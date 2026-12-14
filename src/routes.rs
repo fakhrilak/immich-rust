@@ -70,7 +70,20 @@ pub fn build_router(state: AppState) -> Router {
         .fallback(api_fallback)
         .layer(middleware::from_fn(log_requests))
         .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(state.clone(), webdav_intercept))
         .with_state(state)
+}
+
+async fn webdav_intercept(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path == "/dav" || path.starts_with("/dav/") {
+        return crate::webdav::handle_webdav(State(state), req).await;
+    }
+    next.run(req).await
 }
 
 async fn log_requests(req: Request<Body>, next: Next) -> Response {

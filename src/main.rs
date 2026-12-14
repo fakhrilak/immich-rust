@@ -4,6 +4,7 @@ mod db;
 mod immich_compat;
 mod media;
 mod routes;
+mod webdav;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
