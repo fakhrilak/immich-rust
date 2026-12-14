@@ -51,7 +51,9 @@ pub fn compat_router(state: &AppState) -> Router<AppState> {
         .route("/api/users/me/preferences", get(users_me_preferences))
         .route(
             "/api/users/profile-image",
-            post(upload_profile_image).delete(delete_profile_image),
+            post(upload_profile_image)
+                .layer(DefaultBodyLimit::max(max_bytes))
+                .delete(delete_profile_image),
         )
         .route("/api/users/:id/profile-image", get(serve_profile_image))
         .route("/api/users", get(immich_list_users))
