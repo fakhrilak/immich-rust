@@ -8,6 +8,8 @@ const state = {
   albums: [],
   lightboxIdx: -1,
   searchTimer: null,
+  statsInterval: null,
+  touchStartX: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -43,7 +45,7 @@ function formatDateHeading(iso) {
   return d.toLocaleDateString(undefined, {
     weekday: "short",
     day: "numeric",
-    month: "long",
+    month: "short",
     year: "numeric",
   });
 }
@@ -91,8 +93,8 @@ function showAuth(isSetup) {
   $("auth-view").classList.remove("hidden");
   $("auth-title").textContent = isSetup ? "Create Admin Account" : "Sign In";
   $("auth-subtitle").textContent = isSetup
-    ? "First-time setup for your Raspberry Pi photo server"
-    : "Self-hosted photo & video library";
+    ? "First-time setup for your Raspberry Pi photo cloud"
+    : "Self-hosted photo & video cloud";
   $("auth-submit").textContent = isSetup ? "Create Admin & Start" : "Sign In";
   $("auth-error").classList.add("hidden");
 }
@@ -101,6 +103,7 @@ function enterApp() {
   $("auth-view").classList.add("hidden");
   $("app-shell").classList.remove("hidden");
   $("user-badge").textContent = `${state.user.username} (${state.user.role})`;
+  $("mobile-user-btn").textContent = (state.user.username || "U")[0].toUpperCase();
   if (state.user.role === "admin") {
     $("admin-users-panel").classList.remove("hidden");
   }
@@ -135,18 +138,18 @@ $("auth-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("logout-btn").addEventListener("click", async () => {
+async function doLogout() {
   await api("/api/auth/logout", { method: "POST" });
   state.user = null;
   showAuth(false);
-});
+}
+$("logout-btn").addEventListener("click", doLogout);
+$("mobile-logout-btn").addEventListener("click", doLogout);
+$("mobile-user-btn").addEventListener("click", () => switchView("library"));
 
 // Navigation
 document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const view = btn.dataset.view;
-    switchView(view);
-  });
+  btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 
 function switchView(view) {
@@ -168,30 +171,51 @@ function switchView(view) {
     loadAssets();
   } else if (view === "albums") {
     loadAlbums();
-  } else if (view === "library" && state.user?.role === "admin") {
-    loadUsers();
+  } else if (view === "library") {
+    loadStats();
+    if (state.user?.role === "admin") loadUsers();
   }
 }
 
 async function loadStats() {
   try {
     const s = await api("/api/stats");
-    $("stats-box").textContent = `${s.total_images} photos · ${s.total_videos} videos (${formatBytes(s.total_bytes)})`;
+    const countsText = `${s.total_images} photos · ${s.total_videos} videos`;
+    $("stats-box").textContent = `${countsText} (${formatBytes(s.total_bytes)})`;
+    $("m-storage").textContent = formatBytes(s.total_bytes);
+    $("m-counts").textContent = countsText;
+
     if (s.sys_mem_total_bytes > 0) {
       const pct = Math.min(100, Math.round((s.sys_mem_used_bytes / s.sys_mem_total_bytes) * 100));
+      const color = pct >= 85 ? "#ef4444" : pct >= 65 ? "#f59e0b" : "#22c55e";
+      const ramText = `${formatBytes(s.sys_mem_used_bytes)} / ${formatBytes(s.sys_mem_total_bytes)}`;
+
       $("mem-pct").textContent = `${pct}%`;
-      $("mem-sys").textContent = `${formatBytes(s.sys_mem_used_bytes)} / ${formatBytes(s.sys_mem_total_bytes)}`;
-      const bar = $("mem-bar");
-      bar.style.width = `${pct}%`;
-      bar.style.background = pct >= 85 ? "#ef4444" : pct >= 65 ? "#f59e0b" : "#22c55e";
+      $("mem-sys").textContent = ramText;
+      $("mem-bar").style.width = `${pct}%`;
+      $("mem-bar").style.background = color;
+
+      $("m-ram").textContent = `${pct}%`;
+      $("m-ram-sub").textContent = ramText;
+      $("m-ram-bar").style.width = `${pct}%`;
+      $("m-ram-bar").style.background = color;
     }
     if (s.cpu_usage_pct !== null && s.cpu_usage_pct !== undefined) {
-      $("cpu-badge").textContent = `${Math.round(s.cpu_usage_pct)}%`;
+      const cpuStr = `${Math.round(s.cpu_usage_pct)}%`;
+      $("cpu-badge").textContent = cpuStr;
+      $("m-cpu").textContent = cpuStr;
     }
     if (s.cpu_temp_c !== null && s.cpu_temp_c !== undefined) {
-      $("temp-badge").textContent = `${Number(s.cpu_temp_c).toFixed(1)}°C`;
+      const t = Number(s.cpu_temp_c).toFixed(1);
+      $("temp-badge").textContent = `${t}°C`;
+      $("m-temp").textContent = `${t}°C`;
+      $("m-temp-sub").textContent = s.cpu_temp_c >= 75 ? "Running hot" : "Healthy";
     }
   } catch {}
+}
+
+function getSearchQuery() {
+  return ($("search-input").value || $("mobile-search-input").value || "").trim();
 }
 
 async function loadAssets() {
@@ -199,7 +223,7 @@ async function loadAssets() {
   if (state.view === "favorites") params.set("favorite", "true");
   if (state.view === "videos") params.set("media_type", "video");
   if (state.activeAlbum) params.set("album_id", state.activeAlbum.id);
-  const q = $("search-input").value.trim();
+  const q = getSearchQuery();
   if (q) params.set("search", q);
 
   $("album-banner").classList.toggle("hidden", !state.activeAlbum);
@@ -212,7 +236,7 @@ async function loadAssets() {
     state.assets = data.assets || [];
     renderTimeline();
   } catch (err) {
-    showToast("Failed to load assets: " + err.message);
+    showToast("Failed to load media: " + err.message);
   }
 }
 
@@ -222,6 +246,7 @@ function renderTimeline() {
   $("empty-state").classList.toggle("hidden", state.assets.length > 0);
   if (state.assets.length === 0) return;
 
+  const isMobile = window.innerWidth <= 768;
   const groups = new Map();
   state.assets.forEach((asset, idx) => {
     const dayKey = (asset.taken_at || "").slice(0, 10) || "unknown";
@@ -234,9 +259,9 @@ function renderTimeline() {
   for (const [, group] of groups) {
     const sec = document.createElement("div");
     sec.className = "date-group";
-    const h = document.createElement("h3");
+    const h = document.createElement("div");
     h.className = "date-header";
-    h.textContent = group.label;
+    h.innerHTML = `<span>${group.label}</span><span class="date-count">${group.items.length}</span>`;
     sec.appendChild(h);
 
     const grid = document.createElement("div");
@@ -245,15 +270,14 @@ function renderTimeline() {
     for (const { asset, idx } of group.items) {
       const card = document.createElement("div");
       card.className = "thumb-card";
-      // Justified aspect-ratio sizing like official Immich
-      const ratio =
-        asset.width && asset.height && asset.height > 0
-          ? Math.max(0.55, Math.min(2.1, asset.width / asset.height))
-          : 1.0;
-      const baseH = window.innerWidth <= 768 ? 130 : 210;
-      const basis = Math.round(baseH * ratio);
-      card.style.flexGrow = ratio.toFixed(3);
-      card.style.flexBasis = `${basis}px`;
+      if (!isMobile) {
+        const ratio =
+          asset.width && asset.height && asset.height > 0
+            ? Math.max(0.55, Math.min(2.1, asset.width / asset.height))
+            : 1.0;
+        card.style.flexGrow = ratio.toFixed(3);
+        card.style.flexBasis = `${Math.round(210 * ratio)}px`;
+      }
       card.addEventListener("click", () => openLightbox(idx));
 
       const img = document.createElement("img");
@@ -263,10 +287,10 @@ function renderTimeline() {
       img.alt = asset.filename;
       img.onload = () => {
         card.classList.add("loaded");
-        if (!asset.width && img.naturalWidth && img.naturalHeight) {
+        if (!isMobile && !asset.width && img.naturalWidth && img.naturalHeight) {
           const r = Math.max(0.55, Math.min(2.1, img.naturalWidth / img.naturalHeight));
           card.style.flexGrow = r.toFixed(3);
-          card.style.flexBasis = `${Math.round(baseH * r)}px`;
+          card.style.flexBasis = `${Math.round(210 * r)}px`;
         }
       };
       img.onerror = () => {
@@ -274,7 +298,7 @@ function renderTimeline() {
         img.remove();
         const ph = document.createElement("div");
         ph.className = "video-placeholder";
-        ph.innerHTML = `<div style="font-size:1.3rem;">${asset.media_type === "video" ? "▷" : "🖼"}</div><div>${asset.filename}</div>`;
+        ph.innerHTML = `<div style="font-size:1.3rem;">${asset.media_type === "video" ? "▷" : "🖼"}</div>`;
         card.prepend(ph);
       };
       card.appendChild(img);
@@ -313,8 +337,10 @@ function renderTimeline() {
   }
 }
 
-// Search
-$("search-input").addEventListener("input", () => {
+// Search (Desktop + Mobile Toggle)
+function handleSearchInput(srcEl) {
+  if (srcEl === $("search-input")) $("mobile-search-input").value = srcEl.value;
+  else $("search-input").value = srcEl.value;
   clearTimeout(state.searchTimer);
   state.searchTimer = setTimeout(() => {
     if (!["timeline", "favorites", "videos"].includes(state.view)) {
@@ -323,9 +349,16 @@ $("search-input").addEventListener("input", () => {
       loadAssets();
     }
   }, 250);
+}
+$("search-input").addEventListener("input", (e) => handleSearchInput(e.target));
+$("mobile-search-input").addEventListener("input", (e) => handleSearchInput(e.target));
+$("mobile-search-toggle").addEventListener("click", () => {
+  const bar = $("mobile-search-bar");
+  bar.classList.toggle("hidden");
+  if (!bar.classList.contains("hidden")) $("mobile-search-input").focus();
 });
 
-// Upload (picker + drag & drop)
+// Upload (with Screen Wake Lock on mobile!)
 $("file-input").addEventListener("change", (e) => {
   if (e.target.files?.length) uploadFiles(Array.from(e.target.files));
   e.target.value = "";
@@ -335,22 +368,26 @@ document.body.addEventListener("dragover", (e) => e.preventDefault());
 document.body.addEventListener("drop", (e) => {
   e.preventDefault();
   if (!state.user) return;
-  if (e.dataTransfer?.files?.length) {
-    uploadFiles(Array.from(e.dataTransfer.files));
-  }
+  if (e.dataTransfer?.files?.length) uploadFiles(Array.from(e.dataTransfer.files));
 });
 
 async function uploadFiles(files) {
+  let wakeLock = null;
+  try {
+    if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen");
+  } catch {}
+
   $("upload-bar").classList.remove("hidden");
   let uploaded = 0;
   let duplicates = 0;
   let errors = 0;
 
-  // Upload one by one so RPi 3B memory stays flat
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
+    const pctStart = Math.round(((i + 0.2) / files.length) * 100);
     $("upload-status").textContent = `Uploading ${i + 1}/${files.length}: ${f.name}`;
-    $("upload-progress").style.width = `${Math.round(((i + 0.3) / files.length) * 100)}%`;
+    $("upload-pct").textContent = `${pctStart}%`;
+    $("upload-progress").style.width = `${pctStart}%`;
 
     const fd = new FormData();
     fd.append("file", f, f.name);
@@ -362,18 +399,24 @@ async function uploadFiles(files) {
     } catch {
       errors++;
     }
-    $("upload-progress").style.width = `${Math.round(((i + 1) / files.length) * 100)}%`;
+    const pctEnd = Math.round(((i + 1) / files.length) * 100);
+    $("upload-pct").textContent = `${pctEnd}%`;
+    $("upload-progress").style.width = `${pctEnd}%`;
   }
 
+  try {
+    if (wakeLock) await wakeLock.release();
+  } catch {}
+
   setTimeout(() => $("upload-bar").classList.add("hidden"), 800);
-  showToast(`Done: ${uploaded} uploaded, ${duplicates} skipped (duplicate), ${errors} errors`);
+  showToast(`Done: ${uploaded} uploaded · ${duplicates} skipped · ${errors} errors`);
   loadStats();
   loadAssets();
 }
 
 // Scan local folder
 async function runScan() {
-  showToast("Scanning local library folder...");
+  showToast("Scanning local library...");
   $("scan-result").textContent = "Scanning...";
   try {
     const r = await api("/api/scan", { method: "POST" });
@@ -416,8 +459,8 @@ function renderAlbums() {
     card.innerHTML = `
       <div class="album-cover">${cover}</div>
       <div class="album-info">
-        <div>
-          <strong>${al.name}</strong>
+        <div style="min-width:0;">
+          <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${al.name}</strong>
           <div class="muted">${al.asset_count} items</div>
         </div>
         <button class="btn-danger small" data-del="${al.id}">Del</button>
@@ -440,7 +483,7 @@ function renderAlbums() {
 
 function renderAlbumPicker() {
   const sel = $("lb-album-select");
-  sel.innerHTML = `<option value="">+ Add to album</option>`;
+  sel.innerHTML = `<option value="">+ Album</option>`;
   for (const al of state.albums) {
     const opt = document.createElement("option");
     opt.value = al.id;
@@ -495,7 +538,7 @@ $("add-user-form").addEventListener("submit", async (e) => {
   }
 });
 
-// Lightbox
+// Native-Style Lightbox with Touch Swipe
 function openLightbox(idx) {
   state.lightboxIdx = idx;
   const a = state.assets[idx];
@@ -503,8 +546,15 @@ function openLightbox(idx) {
 
   $("lightbox").classList.remove("hidden");
   $("lb-title").textContent = a.filename;
-  $("lb-fav").textContent = a.is_favorite ? "♥" : "♡";
-  $("lb-fav").style.color = a.is_favorite ? "#ff5c77" : "";
+  $("lb-date").textContent = new Date(a.taken_at).toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  $("lb-fav-icon").textContent = a.is_favorite ? "♥" : "♡";
+  $("lb-fav-icon").style.color = a.is_favorite ? "#ff5c77" : "";
   $("lb-download").href = `/api/assets/${a.id}/original`;
   $("lb-download").download = a.filename;
   $("lb-album-select").value = "";
@@ -521,7 +571,7 @@ function openLightbox(idx) {
     v.onerror = () => {
       const note = document.createElement("div");
       note.className = "muted";
-      note.innerHTML = `Browser cannot decode this video codec directly. <a href="/api/assets/${a.id}/original" download style="color:#a5b4fc;">Download video</a>`;
+      note.innerHTML = `Codec not supported in browser. <a href="/api/assets/${a.id}/original" download style="color:#a5b8ff;">Download video</a>`;
       media.appendChild(note);
     };
     media.appendChild(v);
@@ -534,11 +584,10 @@ function openLightbox(idx) {
   }
 
   const parts = [
-    new Date(a.taken_at).toLocaleString(),
-    a.width && a.height ? `${a.width}×${a.height}` : null,
+    a.width && a.height ? `${a.width} × ${a.height}` : null,
     formatBytes(a.file_size),
     [a.camera_make, a.camera_model].filter(Boolean).join(" ") || null,
-    a.source === "scan" ? "Local Folder" : "Web Upload",
+    a.source === "scan" ? "Local Library" : "Uploaded",
   ].filter(Boolean);
   $("lb-meta").textContent = parts.join("  ·  ");
 }
@@ -546,10 +595,12 @@ function openLightbox(idx) {
 function closeLightbox() {
   $("lightbox").classList.add("hidden");
   $("lb-media").innerHTML = "";
+  $("lb-meta").classList.add("hidden");
   state.lightboxIdx = -1;
 }
 
 $("lb-close").addEventListener("click", closeLightbox);
+$("lb-info-btn").addEventListener("click", () => $("lb-meta").classList.toggle("hidden"));
 $("lb-prev").addEventListener("click", () => {
   if (state.lightboxIdx > 0) openLightbox(state.lightboxIdx - 1);
 });
@@ -557,13 +608,36 @@ $("lb-next").addEventListener("click", () => {
   if (state.lightboxIdx < state.assets.length - 1) openLightbox(state.lightboxIdx + 1);
 });
 
+// Touch swipe in lightbox for mobile
+$("lb-body").addEventListener(
+  "touchstart",
+  (e) => {
+    state.touchStartX = e.changedTouches[0].screenX;
+  },
+  { passive: true }
+);
+$("lb-body").addEventListener(
+  "touchend",
+  (e) => {
+    const dx = e.changedTouches[0].screenX - state.touchStartX;
+    if (Math.abs(dx) > 55) {
+      if (dx < 0 && state.lightboxIdx < state.assets.length - 1) {
+        openLightbox(state.lightboxIdx + 1);
+      } else if (dx > 0 && state.lightboxIdx > 0) {
+        openLightbox(state.lightboxIdx - 1);
+      }
+    }
+  },
+  { passive: true }
+);
+
 $("lb-fav").addEventListener("click", async () => {
   const a = state.assets[state.lightboxIdx];
   if (!a) return;
   const res = await api(`/api/assets/${a.id}/favorite`, { method: "POST" });
   a.is_favorite = res.is_favorite;
-  $("lb-fav").textContent = a.is_favorite ? "♥" : "♡";
-  $("lb-fav").style.color = a.is_favorite ? "#ff5c77" : "";
+  $("lb-fav-icon").textContent = a.is_favorite ? "♥" : "♡";
+  $("lb-fav-icon").style.color = a.is_favorite ? "#ff5c77" : "";
   renderTimeline();
 });
 
