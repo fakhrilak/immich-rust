@@ -8,6 +8,7 @@ pub struct Config {
     pub library_dir: PathBuf,
     pub scan_interval_secs: u64,
     pub max_upload_mb: usize,
+    pub ftp_port: u16,
 }
 
 impl Config {
@@ -33,6 +34,10 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(512);
+        let ftp_port = std::env::var("IMMICH_RS_FTP_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(21);
 
         Self {
             host,
@@ -41,6 +46,7 @@ impl Config {
             library_dir,
             scan_interval_secs,
             max_upload_mb,
+            ftp_port,
         }
     }
 

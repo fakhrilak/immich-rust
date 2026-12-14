@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod db;
+mod ftp;
 mod immich_compat;
 mod media;
 mod routes;
@@ -86,6 +87,14 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                 }
             }
+        });
+    }
+
+    // Built-in lightweight Rust FTP server (port 21 by default, supports PASV/EPSV & REST resume)
+    {
+        let ftp_state = state.clone();
+        tokio::spawn(async move {
+            ftp::run_ftp_server(ftp_state).await;
         });
     }
 
