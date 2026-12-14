@@ -105,6 +105,11 @@ function enterApp() {
     $("admin-users-panel").classList.remove("hidden");
   }
   loadStats();
+  if (!state.statsInterval) {
+    state.statsInterval = setInterval(() => {
+      if (state.user) loadStats();
+    }, 10000);
+  }
   loadAlbums();
   loadAssets();
 }
@@ -172,6 +177,19 @@ async function loadStats() {
   try {
     const s = await api("/api/stats");
     $("stats-box").textContent = `${s.total_images} photos · ${s.total_videos} videos (${formatBytes(s.total_bytes)})`;
+    if (s.app_rss_bytes !== undefined) {
+      $("mem-app").textContent = `immich-rs: ${formatBytes(s.app_rss_bytes)}`;
+    }
+    if (s.sys_mem_total_bytes > 0) {
+      const pct = Math.min(100, Math.round((s.sys_mem_used_bytes / s.sys_mem_total_bytes) * 100));
+      $("mem-sys").textContent = `Pi RAM: ${formatBytes(s.sys_mem_used_bytes)} / ${formatBytes(s.sys_mem_total_bytes)} (${pct}%)`;
+      const bar = $("mem-bar");
+      bar.style.width = `${pct}%`;
+      bar.style.background = pct >= 85 ? "#ef4444" : pct >= 65 ? "#f59e0b" : "#22c55e";
+    }
+    if (s.cpu_temp_c !== null && s.cpu_temp_c !== undefined) {
+      $("temp-badge").textContent = `${s.cpu_temp_c}°C`;
+    }
   } catch {}
 }
 

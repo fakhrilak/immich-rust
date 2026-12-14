@@ -66,6 +66,15 @@
       <div class="sidebar-footer">
         <div class="storage-label">Storage</div>
         <div id="stats-box" class="stats-box muted">Loading...</div>
+        <div class="mem-widget">
+          <div class="mem-row">
+            <span class="storage-label">Memory</span>
+            <span id="temp-badge" class="muted"></span>
+          </div>
+          <div id="mem-app" class="stats-box muted" style="margin-bottom:4px;">immich-rs: -</div>
+          <div class="mem-track"><div id="mem-bar" class="mem-fill"></div></div>
+          <div id="mem-sys" class="muted" style="font-size:0.73rem;margin-top:3px;">Pi RAM: -</div>
+        </div>
         <div class="user-row">
           <span id="user-badge" class="user-badge"></span>
           <button id="logout-btn" class="btn-ghost small">Logout</button>

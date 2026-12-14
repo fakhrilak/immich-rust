@@ -631,6 +631,45 @@ async fn delete_asset(
     Ok(Json(json!({ "deleted": true })))
 }
 
+fn read_linux_memory_stats() -> (u64, u64, u64, Option<f32>) {
+    let mut app_rss_bytes = 0u64;
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        app_rss_bytes = kb * 1024;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let mut mem_total = 0u64;
+    let mut mem_avail = 0u64;
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    mem_total = kb_str.parse::<u64>().unwrap_or(0) * 1024;
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    mem_avail = kb_str.parse::<u64>().unwrap_or(0) * 1024;
+                }
+            }
+        }
+    }
+
+    let cpu_temp_c = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|mc| (mc / 100.0).round() / 10.0);
+
+    (app_rss_bytes, mem_total, mem_avail, cpu_temp_c)
+}
+
 async fn get_stats(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -639,7 +678,20 @@ async fn get_stats(
         .db
         .get_stats(&user.id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(stats))
+    let (app_rss_bytes, sys_mem_total_bytes, sys_mem_available_bytes, cpu_temp_c) =
+        read_linux_memory_stats();
+    let sys_mem_used_bytes = sys_mem_total_bytes.saturating_sub(sys_mem_available_bytes);
+    Ok(Json(json!({
+        "total_assets": stats.total_assets,
+        "total_images": stats.total_images,
+        "total_videos": stats.total_videos,
+        "total_bytes": stats.total_bytes,
+        "app_rss_bytes": app_rss_bytes,
+        "sys_mem_total_bytes": sys_mem_total_bytes,
+        "sys_mem_used_bytes": sys_mem_used_bytes,
+        "sys_mem_available_bytes": sys_mem_available_bytes,
+        "cpu_temp_c": cpu_temp_c
+    })))
 }
 
 async fn trigger_scan(
