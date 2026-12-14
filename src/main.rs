@@ -1,0 +1,116 @@
+mod auth;
+mod config;
+mod db;
+mod immich_compat;
+mod media;
+mod routes;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::{interval, Duration};
+use tracing::info;
+
+use crate::config::Config;
+use crate::db::Database;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub config: Config,
+    pub scan_lock: Arc<Mutex<()>>,
+    pub thumb_sem: Arc<Semaphore>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "immich_rs=info,tower_http=warn".into()),
+        )
+        .init();
+
+    let config = Config::from_env();
+    std::fs::create_dir_all(&config.data_dir)?;
+    std::fs::create_dir_all(config.uploads_dir())?;
+    std::fs::create_dir_all(config.thumbs_dir())?;
+    std::fs::create_dir_all(&config.library_dir)?;
+
+    let db = Database::open(&config.db_path())?;
+    let state = AppState {
+        db,
+        config: config.clone(),
+        scan_lock: Arc::new(Mutex::new(())),
+        thumb_sem: Arc::new(Semaphore::new(2)),
+    };
+
+    // Gentle background backfill for any existing videos/HEIC missing thumbnails
+    {
+        let bf_db = state.db.clone();
+        let bf_cfg = state.config.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                media::backfill_missing_thumbnails(&bf_db, &bf_cfg);
+            })
+            .await;
+        });
+    }
+
+    // Background periodic folder auto-scanner
+    if config.scan_interval_secs > 0 {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(bg_state.config.scan_interval_secs));
+            loop {
+                ticker.tick().await;
+                if let Ok(Some(admin_id)) = bg_state.db.get_first_admin_id() {
+                    if let Ok(_guard) = bg_state.scan_lock.try_lock() {
+                        let db = bg_state.db.clone();
+                        let cfg = bg_state.config.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            media::scan_library_sync(&db, &cfg, &admin_id)
+                        })
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+
+    let app = routes::build_router(state);
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+    info!("immich-rs listening on http://{}", addr);
+    info!("Data dir: {}", config.data_dir.display());
+    info!("Local auto-scan library dir: {}", config.library_dir.display());
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("Shutting down gracefully...");
+}

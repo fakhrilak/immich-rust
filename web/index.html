@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>immich-rs</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Auth / First-run Setup View -->
+  <div id="auth-view" class="auth-view hidden">
+    <div class="auth-card">
+      <div class="brand-logo">
+        <svg class="brand-icon" viewBox="0 0 32 32" width="26" height="26"><circle cx="16" cy="8" r="5" fill="#fa2921"/><circle cx="23.5" cy="13.5" r="5" fill="#ffb400"/><circle cx="20.5" cy="22.5" r="5" fill="#18c249"/><circle cx="11.5" cy="22.5" r="5" fill="#1e83f7"/><circle cx="8.5" cy="13.5" r="5" fill="#a855f7"/></svg>
+        <span>immich-rs</span>
+      </div>
+      <h2 id="auth-title">Sign In</h2>
+      <p id="auth-subtitle" class="muted">Self-hosted photo &amp; video library</p>
+      <form id="auth-form">
+        <label>Username or Email</label>
+        <input id="auth-username" type="text" required autocomplete="username" placeholder="admin" />
+        <label>Password</label>
+        <input id="auth-password" type="password" required autocomplete="current-password" placeholder="••••••••" />
+        <div id="auth-error" class="error-msg hidden"></div>
+        <button id="auth-submit" type="submit" class="btn-primary full">Continue</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand-logo">
+        <svg class="brand-icon" viewBox="0 0 32 32" width="26" height="26"><circle cx="16" cy="8" r="5" fill="#fa2921"/><circle cx="23.5" cy="13.5" r="5" fill="#ffb400"/><circle cx="20.5" cy="22.5" r="5" fill="#18c249"/><circle cx="11.5" cy="22.5" r="5" fill="#1e83f7"/><circle cx="8.5" cy="13.5" r="5" fill="#a855f7"/></svg>
+        <span>immich</span>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="timeline">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+          <span>Photos</span>
+        </button>
+        <button class="nav-item" data-view="videos">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+          <span>Videos</span>
+        </button>
+
+        <div class="nav-divider">Library</div>
+
+        <button class="nav-item" data-view="favorites">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+          <span>Favorites</span>
+        </button>
+        <button class="nav-item" data-view="albums">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>Albums</span>
+        </button>
+        <button class="nav-item" data-view="library">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Utilities</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="storage-label">Storage</div>
+        <div id="stats-box" class="stats-box muted">Loading...</div>
+        <div class="user-row">
+          <span id="user-badge" class="user-badge"></span>
+          <button id="logout-btn" class="btn-ghost small">Logout</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="search-input" type="search" placeholder="Search your photos" />
+        </div>
+        <div class="topbar-actions">
+          <button id="scan-btn" class="btn-ghost">Scan Folder</button>
+          <label class="btn-upload upload-label">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>Upload</span>
+            <input id="file-input" type="file" multiple accept="image/*,video/*" hidden />
+          </label>
+        </div>
+      </header>
+
+      <div id="upload-bar" class="upload-bar hidden">
+        <span id="upload-status">Uploading...</span>
+        <div class="progress-track"><div id="upload-progress" class="progress-fill"></div></div>
+      </div>
+
+      <main id="content-area" class="content-area">
+        <!-- Timeline / Favorites / Videos -->
+        <section id="view-timeline" class="view-section">
+          <div id="album-banner" class="album-banner hidden">
+            <button id="album-back-btn" class="btn-ghost small">← All Albums</button>
+            <h3 id="album-banner-title"></h3>
+          </div>
+          <div id="timeline-container" class="timeline-container"></div>
+          <div id="empty-state" class="empty-state hidden">
+            <h3>No photos or videos yet</h3>
+            <p class="muted">Click <strong>Upload</strong>, drag &amp; drop files here, or place media in your local library folder and click <strong>Scan Folder</strong>.</p>
+          </div>
+        </section>
+
+        <!-- Albums -->
+        <section id="view-albums" class="view-section hidden">
+          <div class="section-header">
+            <h2>Albums</h2>
+            <div class="inline-form">
+              <input id="new-album-name" type="text" placeholder="New album name..." />
+              <button id="create-album-btn" class="btn-primary">Create</button>
+            </div>
+          </div>
+          <div id="albums-grid" class="albums-grid"></div>
+        </section>
+
+        <!-- Library & Users -->
+        <section id="view-library" class="view-section hidden">
+          <h2>Local Folder Auto-Scan</h2>
+          <div class="panel">
+            <p>Watched folder on Raspberry Pi: <code id="library-dir-label">-</code></p>
+            <p class="muted">Files placed here are indexed automatically every 5 minutes (Immich internal folders like <code>thumbs/</code> and <code>encoded-video/</code> are skipped automatically).</p>
+            <button id="scan-btn-2" class="btn-primary">Scan Now</button>
+            <div id="scan-result" class="muted" style="margin-top:10px;"></div>
+          </div>
+
+          <div id="admin-users-panel" class="hidden" style="margin-top:24px;">
+            <h2>User Management</h2>
+            <div class="panel">
+              <form id="add-user-form" class="inline-form wrap">
+                <input id="new-user-name" type="text" placeholder="Username or email" required />
+                <input id="new-user-pass" type="password" placeholder="Password (min 4)" required />
+                <select id="new-user-role">
+                  <option value="user">User</option>
+                  <option value="admin">Admin</option>
+                </select>
+                <button type="submit" class="btn-primary">Add User</button>
+              </form>
+              <div id="add-user-msg" class="muted" style="margin-top:8px;"></div>
+              <ul id="users-list" class="users-list"></ul>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Mobile Bottom Nav -->
+    <nav class="mobile-nav">
+      <button class="nav-item active" data-view="timeline">Photos</button>
+      <button class="nav-item" data-view="videos">Videos</button>
+      <button class="nav-item" data-view="favorites">Favs</button>
+      <button class="nav-item" data-view="albums">Albums</button>
+      <button class="nav-item" data-view="library">Utilities</button>
+    </nav>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="lightbox" class="lightbox hidden">
+    <div class="lightbox-top">
+      <div id="lb-title" class="lb-title"></div>
+      <div class="lb-actions">
+        <button id="lb-fav" class="btn-ghost">♡</button>
+        <select id="lb-album-select" class="album-picker">
+          <option value="">+ Add to album</option>
+        </select>
+        <a id="lb-download" class="btn-ghost" download>Download</a>
+        <button id="lb-delete" class="btn-danger small">Delete</button>
+        <button id="lb-close" class="btn-ghost">✕</button>
+      </div>
+    </div>
+    <div class="lightbox-body">
+      <button id="lb-prev" class="lb-nav prev">‹</button>
+      <div id="lb-media" class="lb-media"></div>
+      <button id="lb-next" class="lb-nav next">›</button>
+    </div>
+    <div id="lb-meta" class="lightbox-meta muted"></div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

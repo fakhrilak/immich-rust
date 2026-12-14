@@ -1,0 +1,743 @@
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: String,
+    pub user_id: String,
+    pub original_path: String,
+    pub thumb_path: Option<String>,
+    pub filename: String,
+    pub mime_type: String,
+    pub media_type: String,
+    pub file_size: i64,
+    pub sha256: String,
+    pub sha1_b64: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub taken_at: String,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub is_favorite: bool,
+    pub source: String,
+    pub device_asset_id: Option<String>,
+    pub device_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Album {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub asset_count: i64,
+    pub cover_asset_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryStats {
+    pub total_assets: i64,
+    pub total_images: i64,
+    pub total_videos: i64,
+    pub total_bytes: i64,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA cache_size = -8000;
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS assets (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                original_path TEXT NOT NULL,
+                thumb_path TEXT,
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                taken_at TEXT NOT NULL,
+                camera_make TEXT,
+                camera_model TEXT,
+                latitude REAL,
+                longitude REAL,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'upload',
+                device_asset_id TEXT,
+                device_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_assets_user_taken ON assets(user_id, taken_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_assets_sha256 ON assets(user_id, sha256);
+            CREATE INDEX IF NOT EXISTS idx_assets_path ON assets(original_path);
+
+            CREATE TABLE IF NOT EXISTS albums (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS album_assets (
+                album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (album_id, asset_id)
+            );
+            ",
+        )?;
+
+        // Safe migrations for existing databases
+        let _ = conn.execute("ALTER TABLE assets ADD COLUMN device_asset_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE assets ADD COLUMN device_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE assets ADD COLUMN sha1_b64 TEXT", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(user_id, device_id, device_asset_id)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_sha1 ON assets(user_id, sha1_b64)",
+            [],
+        );
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn user_count(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        Ok(count)
+    }
+
+    pub fn get_first_admin_id(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn
+            .query_row(
+                "SELECT id FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn create_user(&self, id: &str, username: &str, password_hash: &str, role: &str) -> Result<User> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, username, password_hash, role, now],
+        )?;
+        Ok(User {
+            id: id.to_string(),
+            username: username.to_string(),
+            role: role.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn find_user_for_login(&self, username: &str) -> Result<Option<(User, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, username, role, created_at, password_hash FROM users WHERE username = ?1",
+                params![username],
+                |r| {
+                    Ok((
+                        User {
+                            id: r.get(0)?,
+                            username: r.get(1)?,
+                            role: r.get(2)?,
+                            created_at: r.get(3)?,
+                        },
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_users(&self) -> Result<Vec<User>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, username, role, created_at FROM users ORDER BY created_at ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(User {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                role: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_session(&self, token: &str, user_id: &str, expires_at: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![token, user_id, now, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_user_by_session(&self, token: &str) -> Result<Option<User>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let user = conn
+            .query_row(
+                "SELECT u.id, u.username, u.role, u.created_at
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.token = ?1 AND s.expires_at > ?2",
+                params![token, now],
+                |r| {
+                    Ok(User {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        role: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(user)
+    }
+
+    pub fn delete_session(&self, token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?;
+        Ok(())
+    }
+
+    pub fn asset_exists_by_sha256(&self, user_id: &str, sha256: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn
+            .query_row(
+                "SELECT id FROM assets WHERE user_id = ?1 AND sha256 = ?2 LIMIT 1",
+                params![user_id, sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn asset_exists_by_path(&self, original_path: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM assets WHERE original_path = ?1",
+            params![original_path],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn insert_asset(&self, asset: &Asset) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO assets (
+                id, user_id, original_path, thumb_path, filename, mime_type, media_type,
+                file_size, sha256, sha1_b64, width, height, taken_at, camera_make, camera_model,
+                latitude, longitude, is_favorite, source, device_asset_id, device_id, created_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+            params![
+                asset.id,
+                asset.user_id,
+                asset.original_path,
+                asset.thumb_path,
+                asset.filename,
+                asset.mime_type,
+                asset.media_type,
+                asset.file_size,
+                asset.sha256,
+                asset.sha1_b64,
+                asset.width,
+                asset.height,
+                asset.taken_at,
+                asset.camera_make,
+                asset.camera_model,
+                asset.latitude,
+                asset.longitude,
+                if asset.is_favorite { 1 } else { 0 },
+                asset.source,
+                asset.device_asset_id,
+                asset.device_id,
+                asset.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_assets(
+        &self,
+        user_id: &str,
+        favorite_only: bool,
+        media_type: Option<&str>,
+        search: Option<&str>,
+        album_id: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT a.id, a.user_id, a.original_path, a.thumb_path, a.filename, a.mime_type,
+                    a.media_type, a.file_size, a.sha256, a.sha1_b64, a.width, a.height, a.taken_at,
+                    a.camera_make, a.camera_model, a.latitude, a.longitude, a.is_favorite,
+                    a.source, a.device_asset_id, a.device_id, a.created_at
+             FROM assets a ",
+        );
+
+        let mut conditions = vec!["a.user_id = ?".to_string()];
+        let mut param_values: Vec<rusqlite::types::Value> = vec![user_id.to_string().into()];
+
+        if let Some(aid) = album_id {
+            sql.push_str("JOIN album_assets aa ON aa.asset_id = a.id ");
+            conditions.push("aa.album_id = ?".to_string());
+            param_values.push(aid.to_string().into());
+        }
+
+        if favorite_only {
+            conditions.push("a.is_favorite = 1".to_string());
+        }
+
+        if let Some(mt) = media_type {
+            if !mt.is_empty() && mt != "all" {
+                conditions.push("a.media_type = ?".to_string());
+                param_values.push(mt.to_string().into());
+            }
+        }
+
+        if let Some(q) = search {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                conditions.push(
+                    "(a.filename LIKE ? OR a.camera_make LIKE ? OR a.camera_model LIKE ? OR a.taken_at LIKE ?)"
+                        .to_string(),
+                );
+                let pattern = format!("%{}%", trimmed);
+                for _ in 0..4 {
+                    param_values.push(pattern.clone().into());
+                }
+            }
+        }
+
+        sql.push_str("WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+        sql.push_str(" ORDER BY a.taken_at DESC, a.created_at DESC LIMIT ? OFFSET ?");
+        param_values.push(limit.into());
+        param_values.push(offset.into());
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(param_values), Self::row_to_asset)?;
+        let mut assets = Vec::new();
+        for r in rows {
+            assets.push(r?);
+        }
+        Ok(assets)
+    }
+
+    pub fn get_asset(&self, id: &str, user_id: &str) -> Result<Option<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let asset = conn
+            .query_row(
+                "SELECT id, user_id, original_path, thumb_path, filename, mime_type,
+                        media_type, file_size, sha256, sha1_b64, width, height, taken_at,
+                        camera_make, camera_model, latitude, longitude, is_favorite,
+                        source, device_asset_id, device_id, created_at
+                 FROM assets WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+                Self::row_to_asset,
+            )
+            .optional()?;
+        Ok(asset)
+    }
+
+    pub fn update_asset_sha1(&self, id: &str, sha1_b64: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE assets SET sha1_b64 = ?1 WHERE id = ?2",
+            params![sha1_b64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_asset_id_by_sha1(&self, user_id: &str, sha1_b64: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn
+            .query_row(
+                "SELECT id FROM assets WHERE user_id = ?1 AND sha1_b64 = ?2 LIMIT 1",
+                params![user_id, sha1_b64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn list_assets_missing_sha1(&self, limit: i64) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, original_path FROM assets WHERE sha1_b64 IS NULL LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_favorite(&self, id: &str, user_id: &str, fav: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE assets SET is_favorite = ?1 WHERE id = ?2 AND user_id = ?3",
+            params![if fav { 1 } else { 0 }, id, user_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn update_asset_thumb(&self, id: &str, thumb_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE assets SET thumb_path = ?1 WHERE id = ?2",
+            params![thumb_path, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_asset_dimensions_and_date(
+        &self,
+        id: &str,
+        width: Option<i32>,
+        height: Option<i32>,
+        taken_at: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let (Some(w), Some(h)) = (width, height) {
+            conn.execute(
+                "UPDATE assets SET width = ?1, height = ?2 WHERE id = ?3",
+                params![w, h, id],
+            )?;
+        }
+        if let Some(dt) = taken_at {
+            conn.execute(
+                "UPDATE assets SET taken_at = ?1 WHERE id = ?2",
+                params![dt, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn purge_immich_internal_duplicates(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n1 = conn.execute(
+            "DELETE FROM assets WHERE source = 'scan' AND (
+                original_path LIKE '%/thumbs/%' OR
+                original_path LIKE '%/encoded-video/%' OR
+                original_path LIKE '%/profile/%' OR
+                original_path LIKE '%/backups/%'
+            )",
+            [],
+        )?;
+        // Also remove any duplicate rows sharing the same (user_id, sha1_b64) so Immich mobile SQLite never hits UNIQUE/FK conflicts
+        let n2 = conn.execute(
+            "DELETE FROM assets WHERE sha1_b64 IS NOT NULL AND rowid NOT IN (
+                SELECT MIN(rowid) FROM assets WHERE sha1_b64 IS NOT NULL GROUP BY user_id, sha1_b64
+            )",
+            [],
+        )?;
+        Ok(n1 + n2)
+    }
+
+    pub fn list_videos_missing_meta(&self, limit: i64) -> Result<Vec<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, original_path, thumb_path, filename, mime_type,
+                    media_type, file_size, sha256, sha1_b64, width, height, taken_at,
+                    camera_make, camera_model, latitude, longitude, is_favorite,
+                    source, device_asset_id, device_id, created_at
+             FROM assets WHERE media_type = 'video' AND width IS NULL LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], Self::row_to_asset)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_assets_missing_thumbs(&self, limit: i64) -> Result<Vec<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, original_path, thumb_path, filename, mime_type,
+                    media_type, file_size, sha256, sha1_b64, width, height, taken_at,
+                    camera_make, camera_model, latitude, longitude, is_favorite,
+                    source, device_asset_id, device_id, created_at
+             FROM assets WHERE thumb_path IS NULL ORDER BY taken_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], Self::row_to_asset)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_existing_device_asset_ids(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        candidate_ids: &[String],
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut found = Vec::new();
+        let mut stmt = conn.prepare(
+            "SELECT 1 FROM assets WHERE user_id = ?1 AND device_id = ?2 AND device_asset_id = ?3 LIMIT 1",
+        )?;
+        for cid in candidate_ids {
+            let exists: Option<i64> = stmt
+                .query_row(params![user_id, device_id, cid], |r| r.get(0))
+                .optional()?;
+            if exists.is_some() {
+                found.push(cid.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn list_device_asset_ids(&self, user_id: &str, device_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT device_asset_id FROM assets WHERE user_id = ?1 AND device_id = ?2 AND device_asset_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![user_id, device_id], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_album_asset_ids(&self, album_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT asset_id FROM album_assets WHERE album_id = ?1")?;
+        let rows = stmt.query_map(params![album_id], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn toggle_favorite(&self, id: &str, user_id: &str) -> Result<Option<bool>> {
+        let conn = self.conn.lock().unwrap();
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT is_favorite FROM assets WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(cur) = current {
+            let next = if cur == 0 { 1 } else { 0 };
+            conn.execute(
+                "UPDATE assets SET is_favorite = ?1 WHERE id = ?2 AND user_id = ?3",
+                params![next, id, user_id],
+            )?;
+            Ok(Some(next == 1))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn delete_asset(&self, id: &str, user_id: &str) -> Result<Option<Asset>> {
+        let asset = self.get_asset(id, user_id)?;
+        if asset.is_some() {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM assets WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+            )?;
+        }
+        Ok(asset)
+    }
+
+    pub fn get_stats(&self, user_id: &str) -> Result<LibraryStats> {
+        let conn = self.conn.lock().unwrap();
+        let stats = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN media_type = 'image' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN media_type = 'video' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(file_size), 0)
+             FROM assets WHERE user_id = ?1",
+            params![user_id],
+            |r| {
+                Ok(LibraryStats {
+                    total_assets: r.get(0)?,
+                    total_images: r.get(1)?,
+                    total_videos: r.get(2)?,
+                    total_bytes: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(stats)
+    }
+
+    pub fn create_album(&self, id: &str, user_id: &str, name: &str) -> Result<Album> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO albums (id, user_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, user_id, name, now],
+        )?;
+        Ok(Album {
+            id: id.to_string(),
+            user_id: user_id.to_string(),
+            name: name.to_string(),
+            asset_count: 0,
+            cover_asset_id: None,
+            created_at: now,
+        })
+    }
+
+    pub fn list_albums(&self, user_id: &str) -> Result<Vec<Album>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT al.id, al.user_id, al.name, al.created_at,
+                    (SELECT COUNT(*) FROM album_assets aa WHERE aa.album_id = al.id) as cnt,
+                    (SELECT aa.asset_id FROM album_assets aa
+                     JOIN assets a ON a.id = aa.asset_id
+                     WHERE aa.album_id = al.id
+                     ORDER BY a.taken_at DESC LIMIT 1) as cover_id
+             FROM albums al
+             WHERE al.user_id = ?1
+             ORDER BY al.created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| {
+            Ok(Album {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                name: r.get(2)?,
+                created_at: r.get(3)?,
+                asset_count: r.get(4)?,
+                cover_asset_id: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_assets_to_album(&self, album_id: &str, user_id: &str, asset_ids: &[String]) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let owns: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM albums WHERE id = ?1 AND user_id = ?2",
+            params![album_id, user_id],
+            |r| r.get(0),
+        )?;
+        if owns == 0 {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut added = 0;
+        for aid in asset_ids {
+            let res = conn.execute(
+                "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at)
+                 SELECT ?1, id, ?3 FROM assets WHERE id = ?2 AND user_id = ?4",
+                params![album_id, aid, now, user_id],
+            )?;
+            added += res;
+        }
+        Ok(added)
+    }
+
+    pub fn delete_album(&self, album_id: &str, user_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM albums WHERE id = ?1 AND user_id = ?2",
+            params![album_id, user_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
+        Ok(Asset {
+            id: r.get(0)?,
+            user_id: r.get(1)?,
+            original_path: r.get(2)?,
+            thumb_path: r.get(3)?,
+            filename: r.get(4)?,
+            mime_type: r.get(5)?,
+            media_type: r.get(6)?,
+            file_size: r.get(7)?,
+            sha256: r.get(8)?,
+            sha1_b64: r.get(9)?,
+            width: r.get(10)?,
+            height: r.get(11)?,
+            taken_at: r.get(12)?,
+            camera_make: r.get(13)?,
+            camera_model: r.get(14)?,
+            latitude: r.get(15)?,
+            longitude: r.get(16)?,
+            is_favorite: r.get::<_, i64>(17)? != 0,
+            source: r.get(18)?,
+            device_asset_id: r.get(19)?,
+            device_id: r.get(20)?,
+            created_at: r.get(21)?,
+        })
+    }
+}

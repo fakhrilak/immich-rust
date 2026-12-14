@@ -1,0 +1,1254 @@
+use axum::{
+    body::Body,
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Multipart, Path, Query, State,
+    },
+    http::{header, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::auth::AuthUser;
+use crate::db::{Album, Asset, User};
+use crate::media::{
+    classify_media, ensure_asset_thumbnail, ingest_file_fast, probe_video_meta,
+};
+use crate::routes::{serve_original, serve_thumb};
+use crate::AppState;
+
+pub fn compat_router(state: &AppState) -> Router<AppState> {
+    let max_bytes = state.config.max_upload_mb * 1024 * 1024;
+
+    Router::new()
+        // Server info
+        .route("/.well-known/immich", get(well_known_immich))
+        .route("/api/.well-known/immich", get(well_known_immich))
+        .route("/api/server/ping", get(server_ping))
+        .route("/api/server/version", get(server_version))
+        .route("/api/server/about", get(server_about))
+        .route("/api/server/config", get(server_config))
+        .route("/api/server/features", get(server_features))
+        .route("/api/server/storage", get(server_storage))
+        .route("/api/server/theme", get(server_theme))
+        .route("/api/server/media-types", get(server_media_types))
+        .route("/api/server/statistics", get(server_statistics))
+        .route("/api/server/version-history", get(empty_array))
+        .route("/api/server/license", get(not_found_json))
+        // Auth & Users
+        .route("/api/auth/validateToken", post(validate_token))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/users/me", get(users_me))
+        .route("/api/users/me/preferences", get(users_me_preferences))
+        .route(
+            "/api/users/profile-image",
+            post(upload_profile_image).delete(delete_profile_image),
+        )
+        .route("/api/users/:id/profile-image", get(serve_profile_image))
+        .route("/api/users", get(immich_list_users))
+        .route("/api/sessions", get(empty_array))
+        // Socket.IO / Engine.IO v4 WebSocket for Immich mobile online status
+        .route("/api/socket.io/", get(socketio_ws))
+        .route("/api/socket.io", get(socketio_ws))
+        // Assets (Immich mobile upload, dedup, view, playback)
+        .route(
+            "/api/assets",
+            post(immich_upload_asset)
+                .layer(DefaultBodyLimit::max(max_bytes))
+                .put(immich_bulk_update_assets)
+                .delete(immich_bulk_delete_assets),
+        )
+        .route("/api/assets/exist", post(assets_exist))
+        .route("/api/assets/bulk-upload-check", post(bulk_upload_check))
+        .route("/api/assets/metadata", axum::routing::put(empty_array))
+        .route("/api/assets/device/:device_id", get(assets_by_device))
+        .route("/api/assets/:id", get(immich_get_asset))
+        .route("/api/assets/:id/thumbnail", get(immich_serve_thumbnail))
+        .route("/api/assets/:id/video/playback", get(serve_original))
+        // Timeline (v1) & Sync Stream (v2)
+        .route("/api/timeline/buckets", get(timeline_buckets))
+        .route("/api/timeline/bucket", get(timeline_bucket))
+        .route("/api/sync/stream", post(sync_stream))
+        .route(
+            "/api/sync/ack",
+            get(empty_array).post(no_content).delete(no_content),
+        )
+        .route("/api/sync/full-sync", post(no_content))
+        // Albums (Immich mobile)
+        .route("/api/albums", get(immich_list_albums))
+        .route("/api/albums/:id", get(immich_get_album))
+        // Misc empty endpoints so mobile app loads cleanly
+        .route("/api/memories", get(empty_array))
+        .route("/api/people", get(empty_people))
+        .route("/api/partners", get(empty_array))
+        .route("/api/shared-links", get(empty_array))
+        .route("/api/tags", get(empty_array))
+        .route("/api/stacks", get(empty_array))
+        .route("/api/notifications", get(empty_array))
+        .route("/api/activities", get(empty_array))
+        .route("/api/libraries", get(empty_array))
+        .route("/api/search/metadata", post(empty_search))
+        .route("/api/api-keys/me", get(not_found_json))
+}
+
+pub async fn api_fallback(method: Method, uri: Uri) -> impl IntoResponse {
+    warn!("Unmatched Immich API request: {} {}", method, uri);
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "message": format!("Endpoint not implemented in immich-rs: {} {}", method, uri),
+            "error": "Not Found",
+            "statusCode": 404
+        })),
+    )
+}
+
+fn compat_version_tuple() -> (u32, u32, u32) {
+    let raw = std::env::var("IMMICH_RS_COMPAT_VERSION").unwrap_or_else(|_| "3.4.2".to_string());
+    let parts: Vec<u32> = raw.split('.').filter_map(|p| p.parse().ok()).collect();
+    if parts.len() == 3 {
+        (parts[0], parts[1], parts[2])
+    } else {
+        (3, 4, 2)
+    }
+}
+
+pub fn user_email(u: &User) -> String {
+    if u.username.contains('@') {
+        u.username.clone()
+    } else {
+        format!("{}@immich.local", u.username)
+    }
+}
+
+fn user_profile_info(u: &User) -> (bool, String, String) {
+    let profile_path = format!("/var/lib/immich-rs/profiles/{}.jpg", u.id);
+    if let Ok(meta) = std::fs::metadata(&profile_path) {
+        let changed = meta
+            .modified()
+            .map(|st| chrono::DateTime::<chrono::Utc>::from(st).to_rfc3339())
+            .unwrap_or_else(|_| u.created_at.clone());
+        (true, profile_path, changed)
+    } else {
+        (false, String::new(), u.created_at.clone())
+    }
+}
+
+pub fn user_to_immich_dto(u: &User) -> Value {
+    let (_has_profile, profile_path, changed_at) = user_profile_info(u);
+    json!({
+        "id": u.id,
+        "email": user_email(u),
+        "name": u.username,
+        "profileImagePath": profile_path,
+        "avatarColor": "primary",
+        "profileChangedAt": changed_at,
+        "clusterGroupId": u.id,
+        "isAdmin": u.role == "admin",
+        "shouldChangePassword": false,
+        "createdAt": u.created_at,
+        "updatedAt": u.created_at,
+        "deletedAt": Value::Null,
+        "oauthId": "",
+        "storageLabel": u.username,
+        "quotaSizeInBytes": Value::Null,
+        "quotaUsageInBytes": 0,
+        "status": "active",
+        "license": Value::Null
+    })
+}
+
+fn asset_to_immich_dto(a: &Asset) -> Value {
+    let asset_type = if a.media_type == "video" {
+        "VIDEO"
+    } else {
+        "IMAGE"
+    };
+    json!({
+        "id": a.id,
+        "deviceAssetId": a.device_asset_id.clone().unwrap_or_else(|| a.id.clone()),
+        "ownerId": a.user_id,
+        "deviceId": a.device_id.clone().unwrap_or_else(|| "immich-rs".to_string()),
+        "libraryId": Value::Null,
+        "type": asset_type,
+        "originalPath": a.original_path,
+        "originalFileName": a.filename,
+        "originalMimeType": a.mime_type,
+        "thumbhash": Value::Null,
+        "fileCreatedAt": a.taken_at,
+        "fileModifiedAt": a.taken_at,
+        "localDateTime": a.taken_at,
+        "updatedAt": a.created_at,
+        "isFavorite": a.is_favorite,
+        "isArchived": false,
+        "isTrashed": false,
+        "visibility": "timeline",
+        "duration": "0:00:00.00000",
+        "checksum": a.sha1_b64.clone().unwrap_or_else(|| sha256_hex_to_immich_checksum(&a.sha256)),
+        "livePhotoVideoId": Value::Null,
+        "stack": Value::Null,
+        "hasMetadata": true,
+        "duplicateId": Value::Null,
+        "resized": a.thumb_path.is_some(),
+        "exifInfo": {
+            "make": a.camera_make,
+            "model": a.camera_model,
+            "exifImageWidth": a.width,
+            "exifImageHeight": a.height,
+            "fileSizeInByte": a.file_size,
+            "dateTimeOriginal": a.taken_at,
+            "modifyDate": a.taken_at,
+            "latitude": a.latitude,
+            "longitude": a.longitude,
+            "city": Value::Null,
+            "state": Value::Null,
+            "country": Value::Null,
+            "description": "",
+            "orientation": "1",
+            "timeZone": "UTC"
+        }
+    })
+}
+
+fn album_to_immich_dto(al: &Album, owner: &User, assets: Vec<Value>) -> Value {
+    json!({
+        "id": al.id,
+        "albumName": al.name,
+        "description": "",
+        "createdAt": al.created_at,
+        "updatedAt": al.created_at,
+        "albumThumbnailAssetId": al.cover_asset_id,
+        "shared": false,
+        "sharedUsers": [],
+        "albumUsers": [],
+        "hasSharedLink": false,
+        "ownerId": al.user_id,
+        "owner": user_to_immich_dto(owner),
+        "assetCount": al.asset_count,
+        "assets": assets,
+        "isActivityEnabled": false,
+        "order": "desc"
+    })
+}
+
+#[derive(Deserialize)]
+struct ThumbQuery {
+    size: Option<String>,
+}
+
+async fn immich_serve_thumbnail(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ThumbQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let want_full = matches!(q.size.as_deref(), Some("preview") | Some("fullsize"));
+    if want_full {
+        if let Ok(Some(asset)) = state.db.get_asset(&id, &user.id) {
+            if asset.media_type == "image" {
+                return serve_original(AuthUser(user), State(state), Path(id), headers).await;
+            }
+        }
+    }
+    match serve_thumb(AuthUser(user.clone()), State(state.clone()), Path(id.clone())).await {
+        Ok(resp) => Ok(resp),
+        Err(_) => {
+            // Fallback to original image if thumbnail file doesn't exist
+            if let Ok(Some(asset)) = state.db.get_asset(&id, &user.id) {
+                if asset.media_type == "image" {
+                    return serve_original(AuthUser(user), State(state), Path(id), headers).await;
+                }
+            }
+            Err((StatusCode::NOT_FOUND, "Thumbnail not found"))
+        }
+    }
+}
+
+async fn well_known_immich() -> impl IntoResponse {
+    Json(json!({ "api": { "endpoint": "/api" } }))
+}
+
+async fn server_ping() -> impl IntoResponse {
+    Json(json!({ "res": "pong" }))
+}
+
+async fn server_version() -> impl IntoResponse {
+    let (major, minor, patch) = compat_version_tuple();
+    Json(json!({
+        "major": major,
+        "minor": minor,
+        "patch": patch,
+        "prerelease": Value::Null,
+        "featureLevel": 2
+    }))
+}
+
+async fn server_about() -> impl IntoResponse {
+    let (major, minor, patch) = compat_version_tuple();
+    Json(json!({
+        "version": format!("v{}.{}.{}", major, minor, patch),
+        "versionUrl": "",
+        "licensed": false,
+        "build": "immich-rs",
+        "buildUrl": "",
+        "repository": "immich-rs",
+        "repositoryUrl": "",
+        "sourceRef": "main",
+        "sourceCommit": "",
+        "sourceUrl": "",
+        "thirdPartyBugFeatureUrl": "",
+        "thirdPartyDocumentationUrl": "",
+        "thirdPartySourceUrl": "",
+        "thirdPartySupportUrl": "",
+        "nodejs": "rust",
+        "ffmpeg": "",
+        "imagemagick": "",
+        "libvips": "",
+        "exiftool": "kamadak-exif"
+    }))
+}
+
+async fn server_config(State(state): State<AppState>) -> impl IntoResponse {
+    let is_init = state.db.user_count().unwrap_or(0) > 0;
+    Json(json!({
+        "loginPageMessage": "immich-rs (Raspberry Pi)",
+        "trashDays": 30,
+        "oauthButtonText": "Login with OAuth",
+        "isInitialized": is_init,
+        "isOnboarded": is_init,
+        "externalDomain": "",
+        "publicUsers": false,
+        "mapDarkStyleUrl": "",
+        "mapLightStyleUrl": ""
+    }))
+}
+
+async fn server_features() -> impl IntoResponse {
+    Json(json!({
+        "smartSearch": false,
+        "facialRecognition": false,
+        "duplicateDetection": false,
+        "map": false,
+        "reverseGeocoding": false,
+        "importFaces": false,
+        "sidecar": false,
+        "search": true,
+        "trash": false,
+        "oauth": false,
+        "oauthAutoLaunch": false,
+        "passwordLogin": true,
+        "configFile": false,
+        "email": false
+    }))
+}
+
+async fn server_storage() -> impl IntoResponse {
+    Json(json!({
+        "diskSize": "59 GiB",
+        "diskUse": "3 GiB",
+        "diskAvailable": "55 GiB",
+        "diskSizeRaw": 63350767616_i64,
+        "diskUseRaw": 3221225472_i64,
+        "diskAvailableRaw": 59055800320_i64,
+        "diskUsagePercentage": 5.1
+    }))
+}
+
+async fn server_theme() -> impl IntoResponse {
+    Json(json!({ "customCss": "" }))
+}
+
+async fn server_media_types() -> impl IntoResponse {
+    Json(json!({
+        "video": [".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp"],
+        "image": [".jpg", ".jpeg", ".png", ".webp", ".gif"],
+        "sidecar": []
+    }))
+}
+
+async fn server_statistics(AuthUser(user): AuthUser, State(state): State<AppState>) -> impl IntoResponse {
+    let s = state.db.get_stats(&user.id).ok();
+    Json(json!({
+        "photos": s.as_ref().map(|x| x.total_images).unwrap_or(0),
+        "videos": s.as_ref().map(|x| x.total_videos).unwrap_or(0),
+        "usage": s.as_ref().map(|x| x.total_bytes).unwrap_or(0),
+        "usagePhotos": s.as_ref().map(|x| x.total_bytes).unwrap_or(0),
+        "usageVideos": 0,
+        "usageByUser": []
+    }))
+}
+
+async fn validate_token(AuthUser(_user): AuthUser) -> impl IntoResponse {
+    Json(json!({ "authStatus": true }))
+}
+
+async fn auth_status() -> impl IntoResponse {
+    Json(json!({ "password": true, "pinCode": false }))
+}
+
+async fn users_me(AuthUser(user): AuthUser) -> impl IntoResponse {
+    Json(user_to_immich_dto(&user))
+}
+
+async fn users_me_preferences() -> impl IntoResponse {
+    Json(json!({
+        "download": { "archiveSize": 4294967296_i64, "includeEmbeddedVideos": false },
+        "emailNotifications": { "enabled": false, "albumInvite": false, "albumUpdate": false },
+        "folders": { "enabled": false, "sidebarWeb": false },
+        "memories": { "enabled": false, "duration": 5, "sidebarWeb": false },
+        "people": { "enabled": false, "sidebarWeb": false, "minimumFaces": 3, "updateStrategy": "self" },
+        "purchase": { "hideBuyButtonUntil": "", "showSupportBadge": false },
+        "ratings": { "enabled": false },
+        "sharedLinks": { "enabled": false, "sidebarWeb": false },
+        "tags": { "enabled": false, "sidebarWeb": false },
+        "cast": { "gCastEnabled": false },
+        "albums": { "defaultAssetOrder": "desc" },
+        "recentlyAdded": { "sidebarWeb": false }
+    }))
+}
+
+async fn immich_list_users(AuthUser(user): AuthUser, State(state): State<AppState>) -> impl IntoResponse {
+    let users = state.db.list_users().unwrap_or_else(|_| vec![user]);
+    let arr: Vec<Value> = users.iter().map(user_to_immich_dto).collect();
+    Json(arr)
+}
+
+async fn immich_upload_asset(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Response, (StatusCode, String)> {
+    let user_upload_dir = state.config.uploads_dir().join(&user.id);
+    tokio::fs::create_dir_all(&user_upload_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut device_asset_id: Option<String> = None;
+    let mut device_id: Option<String> = None;
+    let mut file_created_at: Option<String> = None;
+    let mut is_favorite = false;
+    let mut saved_path: Option<PathBuf> = None;
+    let mut original_filename = String::from("upload.jpg");
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "deviceAssetId" => {
+                if let Ok(v) = field.text().await {
+                    if !v.is_empty() {
+                        device_asset_id = Some(v);
+                    }
+                }
+            }
+            "deviceId" => {
+                if let Ok(v) = field.text().await {
+                    if !v.is_empty() {
+                        device_id = Some(v);
+                    }
+                }
+            }
+            "fileCreatedAt" => {
+                if let Ok(v) = field.text().await {
+                    if !v.is_empty() {
+                        file_created_at = Some(v);
+                    }
+                }
+            }
+            "isFavorite" => {
+                if let Ok(v) = field.text().await {
+                    is_favorite = v == "true" || v == "1";
+                }
+            }
+            "assetData" | "file" => {
+                let raw_name = field
+                    .file_name()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("mobile-{}.jpg", Uuid::new_v4()));
+                let clean_name = PathBuf::from(&raw_name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("mobile.jpg")
+                    .to_string();
+                original_filename = clean_name.clone();
+
+                let ext = PathBuf::from(&clean_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "jpg".to_string());
+
+                let dest_path = user_upload_dir.join(format!("{}.{}", Uuid::new_v4(), ext));
+                let mut out_file = File::create(&dest_path)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+                while let Ok(Some(chunk)) = field.chunk().await {
+                    out_file
+                        .write_all(&chunk)
+                        .await
+                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+                let _ = out_file.flush().await;
+                saved_path = Some(dest_path);
+            }
+            _ => {}
+        }
+    }
+
+    let dest_path = saved_path.ok_or((StatusCode::BAD_REQUEST, "Missing assetData field".into()))?;
+    if classify_media(&dest_path).is_none() {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported media type: {}", original_filename),
+        ));
+    }
+
+    let db = state.db.clone();
+    let cfg = state.config.clone();
+    let uid = user.id.clone();
+    let p = dest_path.clone();
+    let fname = original_filename.clone();
+
+    let ingested = tokio::task::spawn_blocking(move || {
+        ingest_file_fast(
+            &db,
+            &cfg,
+            &uid,
+            &p,
+            &fname,
+            "upload",
+            device_asset_id,
+            device_id,
+            file_created_at,
+            is_favorite,
+        )
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    match ingested {
+        Ok(Some(asset)) => {
+            info!("Mobile upload created: {} ({})", asset.filename, asset.id);
+            // Generate thumbnail & video metadata asynchronously so mobile upload never times out
+            let bg_db = state.db.clone();
+            let bg_cfg = state.config.clone();
+            let bg_sem = state.thumb_sem.clone();
+            let bg_asset = asset.clone();
+            tokio::spawn(async move {
+                if let Ok(_permit) = bg_sem.acquire().await {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if bg_asset.media_type == "video" {
+                            let vm = probe_video_meta(std::path::Path::new(&bg_asset.original_path));
+                            let _ = bg_db.update_asset_dimensions_and_date(
+                                &bg_asset.id,
+                                vm.width,
+                                vm.height,
+                                vm.taken_at.as_deref(),
+                            );
+                        }
+                        let _ = ensure_asset_thumbnail(&bg_db, &bg_cfg, &bg_asset);
+                    })
+                    .await;
+                }
+            });
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({ "id": asset.id, "status": "created" })),
+            )
+                .into_response())
+        }
+        Ok(None) => {
+            let _ = tokio::fs::remove_file(&dest_path).await;
+            Ok((
+                StatusCode::OK,
+                Json(json!({ "id": Uuid::new_v4().to_string(), "status": "duplicate" })),
+            )
+                .into_response())
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&dest_path).await;
+            Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetsExistRequest {
+    device_asset_ids: Vec<String>,
+    device_id: String,
+}
+
+async fn assets_exist(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AssetsExistRequest>,
+) -> impl IntoResponse {
+    let existing = state
+        .db
+        .get_existing_device_asset_ids(&user.id, &req.device_id, &req.device_asset_ids)
+        .unwrap_or_default();
+    Json(json!({ "existingIds": existing }))
+}
+
+#[derive(Deserialize)]
+struct BulkUploadCheckItem {
+    id: String,
+    #[allow(dead_code)]
+    checksum: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BulkUploadCheckRequest {
+    assets: Vec<BulkUploadCheckItem>,
+}
+
+async fn bulk_upload_check(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<BulkUploadCheckRequest>,
+) -> impl IntoResponse {
+    let results: Vec<Value> = req
+        .assets
+        .into_iter()
+        .map(|a| {
+            if let Some(ref csum) = a.checksum {
+                if let Ok(Some(existing_id)) = state.db.find_asset_id_by_sha1(&user.id, csum) {
+                    return json!({
+                        "id": a.id,
+                        "action": "reject",
+                        "reason": "duplicate",
+                        "assetId": existing_id
+                    });
+                }
+            }
+            json!({ "id": a.id, "action": "accept" })
+        })
+        .collect();
+    Json(json!({ "results": results }))
+}
+
+async fn assets_by_device(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> impl IntoResponse {
+    let ids = state
+        .db
+        .list_device_asset_ids(&user.id, &device_id)
+        .unwrap_or_default();
+    Json(ids)
+}
+
+async fn immich_get_asset(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let asset = state
+        .db
+        .get_asset(&id, &user.id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(asset_to_immich_dto(&asset)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkUpdateAssetsReq {
+    ids: Vec<String>,
+    is_favorite: Option<bool>,
+}
+
+async fn immich_bulk_update_assets(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<BulkUpdateAssetsReq>,
+) -> impl IntoResponse {
+    if let Some(fav) = req.is_favorite {
+        for id in req.ids {
+            let _ = state.db.set_favorite(&id, &user.id, fav);
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct BulkDeleteAssetsReq {
+    ids: Vec<String>,
+}
+
+async fn immich_bulk_delete_assets(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<BulkDeleteAssetsReq>,
+) -> impl IntoResponse {
+    for id in req.ids {
+        if let Ok(Some(deleted)) = state.db.delete_asset(&id, &user.id) {
+            if let Some(tp) = deleted.thumb_path {
+                let _ = tokio::fs::remove_file(tp).await;
+            }
+            if deleted.source == "upload" {
+                let _ = tokio::fs::remove_file(deleted.original_path).await;
+            }
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
+// Timeline v1 buckets
+async fn timeline_buckets(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let assets = state
+        .db
+        .list_assets(&user.id, false, None, None, None, 10000, 0)
+        .unwrap_or_default();
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for a in assets {
+        let ym = if a.taken_at.len() >= 7 {
+            format!("{}-01T00:00:00.000Z", &a.taken_at[..7])
+        } else {
+            "2026-01-01T00:00:00.000Z".to_string()
+        };
+        *counts.entry(ym).or_insert(0) += 1;
+    }
+
+    let buckets: Vec<Value> = counts
+        .into_iter()
+        .rev()
+        .map(|(time_bucket, count)| json!({ "timeBucket": time_bucket, "count": count }))
+        .collect();
+    Json(buckets)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineBucketQuery {
+    time_bucket: String,
+}
+
+async fn timeline_bucket(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<TimelineBucketQuery>,
+) -> impl IntoResponse {
+    let prefix = if q.time_bucket.len() >= 7 {
+        &q.time_bucket[..7]
+    } else {
+        ""
+    };
+    let assets = state
+        .db
+        .list_assets(&user.id, false, None, None, None, 10000, 0)
+        .unwrap_or_default();
+
+    let mut id = Vec::new();
+    let mut city = Vec::new();
+    let mut country = Vec::new();
+    let mut duration = Vec::new();
+    let mut file_created_at = Vec::new();
+    let mut is_favorite = Vec::new();
+    let mut is_image = Vec::new();
+    let mut is_trashed = Vec::new();
+    let mut live_photo_video_id = Vec::new();
+    let mut local_offset_hours = Vec::new();
+    let mut owner_id = Vec::new();
+    let mut projection_type = Vec::new();
+    let mut ratio = Vec::new();
+    let mut stack = Vec::new();
+    let mut thumbhash = Vec::new();
+    let mut visibility = Vec::new();
+
+    for a in assets {
+        if !prefix.is_empty() && !a.taken_at.starts_with(prefix) {
+            continue;
+        }
+        id.push(a.id);
+        city.push(Value::Null);
+        country.push(Value::Null);
+        duration.push(if a.media_type == "video" {
+            json!("0:00:10.00000")
+        } else {
+            Value::Null
+        });
+        file_created_at.push(a.taken_at);
+        is_favorite.push(a.is_favorite);
+        is_image.push(a.media_type == "image");
+        is_trashed.push(false);
+        live_photo_video_id.push(Value::Null);
+        local_offset_hours.push(0);
+        owner_id.push(a.user_id);
+        projection_type.push(Value::Null);
+        let r = match (a.width, a.height) {
+            (Some(w), Some(h)) if h > 0 => (w as f64) / (h as f64),
+            _ => 1.0,
+        };
+        ratio.push(r);
+        stack.push(Value::Null);
+        thumbhash.push(Value::Null);
+        visibility.push("timeline");
+    }
+
+    Json(json!({
+        "id": id,
+        "city": city,
+        "country": country,
+        "duration": duration,
+        "fileCreatedAt": file_created_at,
+        "isFavorite": is_favorite,
+        "isImage": is_image,
+        "isTrashed": is_trashed,
+        "livePhotoVideoId": live_photo_video_id,
+        "localOffsetHours": local_offset_hours,
+        "ownerId": owner_id,
+        "projectionType": projection_type,
+        "ratio": ratio,
+        "stack": stack,
+        "thumbhash": thumbhash,
+        "visibility": visibility
+    }))
+}
+
+// Immich v2 Sync Stream (JSON Lines)
+#[derive(Deserialize)]
+struct SyncStreamRequest {
+    types: Option<Vec<String>>,
+}
+
+fn to_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn sha256_hex_to_immich_checksum(hex_str: &str) -> String {
+    match hex::decode(hex_str) {
+        Ok(bytes) if bytes.len() >= 20 => to_base64(&bytes[..20]),
+        Ok(bytes) => to_base64(&bytes),
+        Err(_) => to_base64(hex_str.as_bytes()),
+    }
+}
+
+async fn sync_stream(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<SyncStreamRequest>,
+) -> Response {
+    let requested = req.types.unwrap_or_default();
+    info!("Sync stream requested types: {:?}", requested);
+    let wants = |name: &str| requested.is_empty() || requested.iter().any(|t| t == name);
+
+    let mut lines = String::new();
+
+    let (has_profile, _profile_path, profile_changed_at) = user_profile_info(&user);
+
+    if wants("AuthUsersV1") || wants("AuthUsersV2") {
+        let ev_type = if wants("AuthUsersV2") {
+            "AuthUserV2"
+        } else {
+            "AuthUserV1"
+        };
+        let ev = json!({
+            "type": ev_type,
+            "data": {
+                "id": user.id,
+                "email": user_email(&user),
+                "name": user.username,
+                "avatarColor": "primary",
+                "profileChangedAt": profile_changed_at,
+                "hasProfileImage": has_profile,
+                "isAdmin": user.role == "admin",
+                "deletedAt": Value::Null,
+                "oauthId": "",
+                "storageLabel": user.username,
+                "quotaSizeInBytes": Value::Null,
+                "quotaUsageInBytes": 0,
+                "pinCode": Value::Null
+            },
+            "ack": "auth-user-1"
+        });
+        lines.push_str(&ev.to_string());
+        lines.push('\n');
+    }
+
+    if wants("UsersV1") {
+        let ev = json!({
+            "type": "UserV1",
+            "data": {
+                "id": user.id,
+                "email": user_email(&user),
+                "name": user.username,
+                "avatarColor": "primary",
+                "profileChangedAt": profile_changed_at,
+                "hasProfileImage": has_profile,
+                "deletedAt": Value::Null
+            },
+            "ack": "user-1"
+        });
+        lines.push_str(&ev.to_string());
+        lines.push('\n');
+    }
+
+    if wants("AssetsV1") || wants("AssetsV2") || wants("AssetExifsV1") {
+        let raw_assets = state
+            .db
+            .list_assets(&user.id, false, None, None, None, 10000, 0)
+            .unwrap_or_default();
+
+        // Deduplicate by checksum so Immich mobile's UNIQUE(owner_id, checksum) & FK(remote_exif_entity -> remote_asset_entity) never fail
+        let mut seen_checksums = std::collections::HashSet::new();
+        let mut assets = Vec::with_capacity(raw_assets.len());
+        for a in raw_assets {
+            let csum = a
+                .sha1_b64
+                .clone()
+                .unwrap_or_else(|| sha256_hex_to_immich_checksum(&a.sha256));
+            if seen_checksums.insert(csum) {
+                assets.push(a);
+            }
+        }
+
+        if wants("AssetsV1") || wants("AssetsV2") {
+            let is_v2 = wants("AssetsV2");
+            let ev_type = if is_v2 { "AssetV2" } else { "AssetV1" };
+            for a in &assets {
+                let duration_val = if a.media_type == "video" {
+                    if is_v2 {
+                        json!(10)
+                    } else {
+                        json!("0:00:10.00000")
+                    }
+                } else {
+                    Value::Null
+                };
+                let ev = json!({
+                    "type": ev_type,
+                    "data": {
+                        "id": a.id,
+                        "ownerId": a.user_id,
+                        "originalFileName": a.filename,
+                        "thumbhash": Value::Null,
+                        "checksum": a.sha1_b64.clone().unwrap_or_else(|| sha256_hex_to_immich_checksum(&a.sha256)),
+                        "fileCreatedAt": a.taken_at,
+                        "fileModifiedAt": a.taken_at,
+                        "createdAt": a.created_at,
+                        "localDateTime": a.taken_at,
+                        "duration": duration_val,
+                        "type": if a.media_type == "video" { "VIDEO" } else { "IMAGE" },
+                        "deletedAt": Value::Null,
+                        "isFavorite": a.is_favorite,
+                        "visibility": "timeline",
+                        "livePhotoVideoId": Value::Null,
+                        "stackId": Value::Null,
+                        "libraryId": Value::Null,
+                        "width": a.width,
+                        "height": a.height,
+                        "isEdited": false
+                    },
+                    "ack": format!("asset-{}", a.id)
+                });
+                lines.push_str(&ev.to_string());
+                lines.push('\n');
+            }
+        }
+
+        if wants("AssetExifsV1") {
+            for a in &assets {
+                let ev = json!({
+                    "type": "AssetExifV1",
+                    "data": {
+                        "assetId": a.id,
+                        "description": "",
+                        "exifImageWidth": a.width,
+                        "exifImageHeight": a.height,
+                        "fileSizeInByte": a.file_size,
+                        "orientation": "1",
+                        "dateTimeOriginal": a.taken_at,
+                        "modifyDate": a.taken_at,
+                        "timeZone": "UTC",
+                        "latitude": a.latitude,
+                        "longitude": a.longitude,
+                        "projectionType": Value::Null,
+                        "city": Value::Null,
+                        "state": Value::Null,
+                        "country": Value::Null,
+                        "make": a.camera_make,
+                        "model": a.camera_model,
+                        "lensModel": Value::Null,
+                        "fNumber": Value::Null,
+                        "focalLength": Value::Null,
+                        "iso": Value::Null,
+                        "exposureTime": Value::Null,
+                        "profileDescription": Value::Null,
+                        "rating": Value::Null,
+                        "fps": Value::Null
+                    },
+                    "ack": format!("exif-{}", a.id)
+                });
+                lines.push_str(&ev.to_string());
+                lines.push('\n');
+            }
+        }
+    }
+
+    if wants("AlbumsV1") || wants("AlbumsV2") {
+        let ev_type = if wants("AlbumsV2") {
+            "AlbumV2"
+        } else {
+            "AlbumV1"
+        };
+        let albums = state.db.list_albums(&user.id).unwrap_or_default();
+        for al in &albums {
+            let ev = json!({
+                "type": ev_type,
+                "data": {
+                    "id": al.id,
+                    "ownerId": al.user_id,
+                    "name": al.name,
+                    "description": "",
+                    "createdAt": al.created_at,
+                    "updatedAt": al.created_at,
+                    "thumbnailAssetId": al.cover_asset_id,
+                    "isActivityEnabled": false,
+                    "order": "desc"
+                },
+                "ack": format!("album-{}", al.id)
+            });
+            lines.push_str(&ev.to_string());
+            lines.push('\n');
+
+            if wants("AlbumAssetsV1") || wants("AlbumToAssetsV1") {
+                if let Ok(aids) = state.db.list_album_asset_ids(&al.id) {
+                    for aid in aids {
+                        let ev2 = json!({
+                            "type": "AlbumToAssetV1",
+                            "data": {
+                                "albumId": al.id,
+                                "assetId": aid
+                            },
+                            "ack": format!("aa-{}-{}", al.id, aid)
+                        });
+                        lines.push_str(&ev2.to_string());
+                        lines.push('\n');
+                    }
+                }
+            }
+        }
+    }
+
+    let complete = json!({ "type": "SyncCompleteV1", "data": {}, "ack": "complete" });
+    lines.push_str(&complete.to_string());
+    lines.push('\n');
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/jsonlines+json")
+        .body(Body::from(lines))
+        .unwrap()
+}
+
+async fn immich_list_albums(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let albums = state.db.list_albums(&user.id).unwrap_or_default();
+    let out: Vec<Value> = albums
+        .iter()
+        .map(|al| album_to_immich_dto(al, &user, vec![]))
+        .collect();
+    Json(out)
+}
+
+async fn immich_get_album(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let albums = state
+        .db
+        .list_albums(&user.id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let al = albums
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let assets = state
+        .db
+        .list_assets(&user.id, false, None, None, Some(&id), 5000, 0)
+        .unwrap_or_default();
+    let asset_dtos: Vec<Value> = assets.iter().map(asset_to_immich_dto).collect();
+    Ok(Json(album_to_immich_dto(&al, &user, asset_dtos)))
+}
+
+async fn upload_profile_image(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let profiles_dir = state.config.data_dir.join("profiles");
+    tokio::fs::create_dir_all(&profiles_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let dest_path = profiles_dir.join(format!("{}.jpg", user.id));
+    let mut best_bytes: Vec<u8> = Vec::new();
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        let mut buf = Vec::new();
+        while let Ok(Some(chunk)) = field.chunk().await {
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.len() > best_bytes.len() && (field.file_name().is_some() || buf.len() > 64) {
+            best_bytes = buf;
+        }
+    }
+    if best_bytes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Missing image file".into()));
+    }
+    tokio::fs::write(&dest_path, &best_bytes)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    info!("Profile image saved for {}: {} bytes", user.username, best_bytes.len());
+    let now = chrono::Utc::now().to_rfc3339();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "userId": user.id,
+            "profileImagePath": dest_path.to_string_lossy(),
+            "profileChangedAt": now
+        })),
+    ))
+}
+
+async fn delete_profile_image(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let dest_path = state.config.data_dir.join("profiles").join(format!("{}.jpg", user.id));
+    let _ = tokio::fs::remove_file(dest_path).await;
+    StatusCode::NO_CONTENT
+}
+
+async fn serve_profile_image(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    let dest_path = state.config.data_dir.join("profiles").join(format!("{}.jpg", id));
+    let file = File::open(&dest_path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let stream = tokio_util::io::ReaderStream::new(file);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from_stream(stream))
+        .unwrap())
+}
+
+async fn socketio_ws(ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(handle_socketio)
+}
+
+async fn handle_socketio(mut socket: WebSocket) {
+    // Engine.IO v4 open handshake
+    let open = r#"0{"sid":"immich-rs-ws","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#;
+    if socket.send(Message::Text(open.to_string())).await.is_err() {
+        return;
+    }
+
+    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(25));
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                // Engine.IO ping packet ("2")
+                if socket.send(Message::Text("2".to_string())).await.is_err() {
+                    break;
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Text(txt))) => {
+                        if txt == "2" {
+                            let _ = socket.send(Message::Text("3".to_string())).await;
+                        } else if txt.starts_with("40") {
+                            let _ = socket
+                                .send(Message::Text(r#"40{"sid":"immich-rs-ns"}"#.to_string()))
+                                .await;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn empty_array() -> impl IntoResponse {
+    Json(json!([]))
+}
+
+async fn empty_people() -> impl IntoResponse {
+    Json(json!({
+        "total": 0,
+        "visible": 0,
+        "hidden": 0,
+        "hasNextPage": false,
+        "people": []
+    }))
+}
+
+async fn empty_search() -> impl IntoResponse {
+    Json(json!({
+        "albums": { "total": 0, "count": 0, "items": [], "facets": [] },
+        "assets": { "total": 0, "count": 0, "items": [], "facets": [], "nextPage": Value::Null }
+    }))
+}
+
+async fn no_content() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+async fn not_found_json() -> impl IntoResponse {
+    (StatusCode::NOT_FOUND, Json(json!({ "statusCode": 404 })))
+}

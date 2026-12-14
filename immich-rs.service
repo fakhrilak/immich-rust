@@ -1,0 +1,20 @@
+[Unit]
+Description=immich-rs - Lightweight Rust Photo & Video Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/immich-rs
+Environment=IMMICH_RS_HOST=0.0.0.0
+Environment=IMMICH_RS_PORT=2283
+Environment=IMMICH_RS_DATA_DIR=/var/lib/immich-rs
+Environment=IMMICH_RS_LIBRARY_DIR=/var/lib/immich-rs/library
+Environment=IMMICH_RS_SCAN_INTERVAL=300
+Environment=IMMICH_RS_MAX_UPLOAD_MB=512
+Restart=on-failure
+RestartSec=5
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target
