@@ -52,7 +52,7 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request<Body>) ->
         None => return (StatusCode::FORBIDDEN, "Invalid path").into_response(),
     };
 
-    match method.as_str() {
+    let resp = match method.as_str() {
         "OPTIONS" => handle_options(),
         "PROPFIND" => handle_propfind(&root_dir, &target, &rel_path, &headers).await,
         "GET" => handle_get(&target, false).await,
@@ -66,7 +66,9 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request<Body>) ->
         "UNLOCK" => StatusCode::NO_CONTENT.into_response(),
         "PROPPATCH" => handle_proppatch(&rel_path),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-    }
+    };
+    info!("WebDAV {} {} -> {}", method, uri.path(), resp.status().as_u16());
+    resp
 }
 
 fn user_dav_root(state: &AppState, user: &User) -> PathBuf {
@@ -364,6 +366,9 @@ async fn handle_put(state: &AppState, user: &User, target: &Path, body: Body) ->
         let fname = filename.clone();
         let elapsed = started.elapsed().as_secs_f64();
 
+        let p_dup = target.to_path_buf();
+        let uid_dup = user.id.clone();
+
         tokio::spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
                 ingest_file_prehashed(
@@ -373,30 +378,53 @@ async fn handle_put(state: &AppState, user: &User, target: &Path, body: Body) ->
             })
             .await;
 
-            if let Ok(Ok(PrehashedIngest::Created(asset))) = res {
-                info!(
-                    "WebDAV upload indexed: {} ({:.1} MB in {:.1}s, id={})",
-                    asset.filename,
-                    total as f64 / (1024.0 * 1024.0),
-                    elapsed,
-                    asset.id
-                );
-                if let Ok(_permit) = sem.acquire().await {
-                    let asset2 = asset.clone();
+            match res {
+                Ok(Ok(PrehashedIngest::Created(asset))) => {
+                    info!(
+                        "WebDAV upload indexed: {} ({:.1} MB in {:.1}s, id={})",
+                        asset.filename,
+                        total as f64 / (1024.0 * 1024.0),
+                        elapsed,
+                        asset.id
+                    );
+                    if let Ok(_permit) = sem.acquire().await {
+                        let asset2 = asset.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if asset2.media_type == "video" {
+                                let vm = probe_video_meta(Path::new(&asset2.original_path));
+                                let _ = db2.update_asset_dimensions_and_date(
+                                    &asset2.id,
+                                    vm.width,
+                                    vm.height,
+                                    vm.taken_at.as_deref(),
+                                );
+                            }
+                            let _ = ensure_asset_thumbnail(&db2, &cfg, &asset2);
+                        })
+                        .await;
+                    }
+                }
+                Ok(Ok(PrehashedIngest::Duplicate(existing_id))) => {
+                    // Replace duplicate file with a hardlink to the existing asset so disk usage is 0 extra bytes!
                     let _ = tokio::task::spawn_blocking(move || {
-                        if asset2.media_type == "video" {
-                            let vm = probe_video_meta(Path::new(&asset2.original_path));
-                            let _ = db2.update_asset_dimensions_and_date(
-                                &asset2.id,
-                                vm.width,
-                                vm.height,
-                                vm.taken_at.as_deref(),
-                            );
+                        if let Ok(Some(existing)) = db2.get_asset(&existing_id, &uid_dup) {
+                            let existing_path = Path::new(&existing.original_path);
+                            if existing_path != p_dup && existing_path.exists() {
+                                if std::fs::remove_file(&p_dup).is_ok() {
+                                    if std::fs::hard_link(existing_path, &p_dup).is_ok() {
+                                        info!(
+                                            "WebDAV duplicate deduplicated via hardlink (0 extra bytes): {} -> {}",
+                                            p_dup.display(),
+                                            existing_path.display()
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        let _ = ensure_asset_thumbnail(&db2, &cfg, &asset2);
                     })
                     .await;
                 }
+                _ => {}
             }
         });
     }
