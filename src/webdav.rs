@@ -18,8 +18,8 @@ use uuid::Uuid;
 use crate::auth::verify_password;
 use crate::db::User;
 use crate::media::{
-    bytes_to_base64, classify_media, ensure_asset_thumbnail, ingest_file_prehashed,
-    probe_video_meta, PrehashedIngest,
+    bytes_to_base64, classify_media, ensure_asset_thumbnail, ingest_and_organize_dated,
+    PrehashedIngest,
 };
 use crate::AppState;
 
@@ -72,21 +72,7 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request<Body>) ->
 }
 
 fn user_dav_root(state: &AppState, user: &User) -> PathBuf {
-    if user.role == "admin" {
-        state.config.library_dir.clone()
-    } else {
-        let safe_name: String = user
-            .username
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let folder = if safe_name.is_empty() {
-            user.id.clone()
-        } else {
-            safe_name
-        };
-        state.config.library_dir.join(folder)
-    }
+    state.config.ftp_user_dir(&user.username, &user.id)
 }
 
 fn authenticate_basic(state: &AppState, headers: &HeaderMap) -> Option<User> {
@@ -355,25 +341,27 @@ async fn handle_put(state: &AppState, user: &User, target: &Path, body: Body) ->
     let sha256_hex = hex::encode(h256.finalize());
     let sha1_b64 = bytes_to_base64(&h1.finalize());
 
-    // Immediately ingest supported media (skip macOS AppleDouble ._* / hidden files)
+    // Immediately organize into private per-user dated Immich storage & index
     if !filename.starts_with('.') && total > 0 && classify_media(target).is_some() {
         let db = state.db.clone();
         let db2 = state.db.clone();
         let cfg = state.config.clone();
+        let cfg2 = state.config.clone();
         let sem = state.thumb_sem.clone();
         let uid = user.id.clone();
         let p = target.to_path_buf();
         let fname = filename.clone();
         let elapsed = started.elapsed().as_secs_f64();
 
-        let p_dup = target.to_path_buf();
-        let uid_dup = user.id.clone();
-
         tokio::spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                ingest_file_prehashed(
-                    &db, &uid, &p, &fname, "scan", None, None, None, false, total, sha256_hex,
-                    sha1_b64,
+                ingest_and_organize_dated(
+                    &db,
+                    &cfg,
+                    &uid,
+                    &p,
+                    &fname,
+                    Some((sha256_hex, sha1_b64)),
                 )
             })
             .await;
@@ -381,48 +369,24 @@ async fn handle_put(state: &AppState, user: &User, target: &Path, body: Body) ->
             match res {
                 Ok(Ok(PrehashedIngest::Created(asset))) => {
                     info!(
-                        "WebDAV upload indexed: {} ({:.1} MB in {:.1}s, id={})",
+                        "WebDAV organized & indexed: {} ({:.1} MB in {:.1}s) -> {}",
                         asset.filename,
                         total as f64 / (1024.0 * 1024.0),
                         elapsed,
-                        asset.id
+                        asset.original_path
                     );
                     if let Ok(_permit) = sem.acquire().await {
-                        let asset2 = asset.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            if asset2.media_type == "video" {
-                                let vm = probe_video_meta(Path::new(&asset2.original_path));
-                                let _ = db2.update_asset_dimensions_and_date(
-                                    &asset2.id,
-                                    vm.width,
-                                    vm.height,
-                                    vm.taken_at.as_deref(),
-                                );
-                            }
-                            let _ = ensure_asset_thumbnail(&db2, &cfg, &asset2);
+                            let _ = ensure_asset_thumbnail(&db2, &cfg2, &asset);
                         })
                         .await;
                     }
                 }
                 Ok(Ok(PrehashedIngest::Duplicate(existing_id))) => {
-                    // Replace duplicate file with a hardlink to the existing asset so disk usage is 0 extra bytes!
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(Some(existing)) = db2.get_asset(&existing_id, &uid_dup) {
-                            let existing_path = Path::new(&existing.original_path);
-                            if existing_path != p_dup && existing_path.exists() {
-                                if std::fs::remove_file(&p_dup).is_ok() {
-                                    if std::fs::hard_link(existing_path, &p_dup).is_ok() {
-                                        info!(
-                                            "WebDAV duplicate deduplicated via hardlink (0 extra bytes): {} -> {}",
-                                            p_dup.display(),
-                                            existing_path.display()
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .await;
+                    info!(
+                        "WebDAV duplicate deduplicated via hardlink (0 extra bytes): {} (existing={})",
+                        filename, existing_id
+                    );
                 }
                 _ => {}
             }

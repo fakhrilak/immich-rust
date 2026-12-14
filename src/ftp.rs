@@ -11,8 +11,8 @@ use tracing::{info, warn};
 use crate::auth::verify_password;
 use crate::db::User;
 use crate::media::{
-    bytes_to_base64, classify_media, compute_hashes, ensure_asset_thumbnail, ingest_file_prehashed,
-    probe_video_meta, PrehashedIngest,
+    bytes_to_base64, classify_media, ensure_asset_thumbnail, ingest_and_organize_dated,
+    PrehashedIngest,
 };
 use crate::AppState;
 
@@ -165,20 +165,8 @@ async fn handle_client(state: AppState, stream: TcpStream) -> std::io::Result<()
 
                 if let Some((user, hash)) = auth_res {
                     if verify_password(arg, &hash) {
-                        let root = if user.role == "admin" {
-                            sess.state.config.library_dir.clone()
-                        } else {
-                            let safe: String = user
-                                .username
-                                .chars()
-                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                                .collect();
-                            sess.state.config.library_dir.join(if safe.is_empty() {
-                                user.id.clone()
-                            } else {
-                                safe
-                            })
-                        };
+                        // Strict per-user private FTP inbox (never shared with other users!)
+                        let root = sess.state.config.ftp_user_dir(&user.username, &user.id);
                         let _ = fs::create_dir_all(&root).await;
                         info!("FTP login: {} (root={})", user.username, root.display());
                         sess.root_dir = root;
@@ -531,7 +519,8 @@ async fn handle_authed_cmd(
 
             send_reply(out, "226 Transfer complete").await?;
 
-            // Immediately index into SQLite & deduplicate via hardlink (0 extra bytes if duplicate!)
+            // Background Immich-style processing: organize by date (uploads/<user_id>/YYYY/YYYY-MM-DD/),
+            // leave 0-byte hardlink in user's private FTP folder, index in SQLite, generate thumbnail!
             let filename = abs
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -542,11 +531,10 @@ async fn handle_authed_cmd(
                     let db = sess.state.db.clone();
                     let db2 = sess.state.db.clone();
                     let cfg = sess.state.config.clone();
+                    let cfg2 = sess.state.config.clone();
                     let sem = sess.state.thumb_sem.clone();
                     let uid = user.id.clone();
-                    let uid_dup = user.id.clone();
                     let p = abs.clone();
-                    let p_dup = abs.clone();
                     let fname = filename.clone();
                     let elapsed = started.elapsed().as_secs_f64();
                     let prehashed = if !is_append {
@@ -557,67 +545,34 @@ async fn handle_authed_cmd(
 
                     tokio::spawn(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            let fsize = std::fs::metadata(&p).map(|m| m.len() as i64).unwrap_or(0);
-                            if fsize <= 0 {
-                                return Err(anyhow::anyhow!("Empty file"));
-                            }
-                            let (sha256_hex, sha1_b64) = match prehashed {
-                                Some(pair) => pair,
-                                None => compute_hashes(&p)?,
-                            };
-                            ingest_file_prehashed(
-                                &db, &uid, &p, &fname, "scan", None, None, None, false, fsize,
-                                sha256_hex, sha1_b64,
-                            )
+                            ingest_and_organize_dated(&db, &cfg, &uid, &p, &fname, prehashed)
                         })
                         .await;
 
                         match res {
                             Ok(Ok(PrehashedIngest::Created(asset))) => {
                                 info!(
-                                    "FTP upload indexed: {} ({:.1} MB in {:.1}s, id={})",
+                                    "FTP organized & indexed: {} ({:.1} MB in {:.1}s) -> {}",
                                     asset.filename,
                                     asset.file_size as f64 / (1024.0 * 1024.0),
                                     elapsed,
-                                    asset.id
+                                    asset.original_path
                                 );
                                 if let Ok(_permit) = sem.acquire().await {
-                                    let asset2 = asset.clone();
                                     let _ = tokio::task::spawn_blocking(move || {
-                                        if asset2.media_type == "video" {
-                                            let vm = probe_video_meta(Path::new(&asset2.original_path));
-                                            let _ = db2.update_asset_dimensions_and_date(
-                                                &asset2.id,
-                                                vm.width,
-                                                vm.height,
-                                                vm.taken_at.as_deref(),
-                                            );
-                                        }
-                                        let _ = ensure_asset_thumbnail(&db2, &cfg, &asset2);
+                                        let _ = ensure_asset_thumbnail(&db2, &cfg2, &asset);
                                     })
                                     .await;
                                 }
                             }
                             Ok(Ok(PrehashedIngest::Duplicate(existing_id))) => {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    if let Ok(Some(existing)) = db2.get_asset(&existing_id, &uid_dup) {
-                                        let existing_path = Path::new(&existing.original_path);
-                                        if existing_path != p_dup && existing_path.exists() {
-                                            if std::fs::remove_file(&p_dup).is_ok() {
-                                                if std::fs::hard_link(existing_path, &p_dup).is_ok() {
-                                                    info!(
-                                                        "FTP duplicate deduplicated via hardlink (0 extra bytes): {} -> {}",
-                                                        p_dup.display(),
-                                                        existing_path.display()
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                })
-                                .await;
+                                info!(
+                                    "FTP duplicate deduplicated via hardlink (0 extra bytes): {} (existing={})",
+                                    filename, existing_id
+                                );
                             }
-                            _ => {}
+                            Err(e) => warn!("FTP background task failed: {}", e),
+                            Ok(Err(e)) => warn!("FTP ingest failed for {}: {}", filename, e),
                         }
                     });
                 }

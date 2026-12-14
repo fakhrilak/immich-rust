@@ -519,6 +519,144 @@ pub fn ingest_file_prehashed(
     Ok(PrehashedIngest::Created(asset))
 }
 
+/// Immich-style background processor for FTP / WebDAV uploads:
+/// 1. Deduplicates against user's existing assets (replaces duplicate with 0-byte hardlink).
+/// 2. Extracts EXIF / ffprobe capture date (YYYY/YYYY-MM-DD).
+/// 3. Moves file into private per-user dated storage: uploads/<user_id>/<YYYY>/<YYYY-MM-DD>/<filename>
+///    and leaves a 0-byte hardlink in the user's FTP/WebDAV inbox so clients don't re-upload.
+/// 4. Indexes into SQLite under `user_id` and returns the created Asset for thumbnail generation.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_and_organize_dated(
+    db: &Database,
+    config: &Config,
+    user_id: &str,
+    incoming_path: &Path,
+    filename: &str,
+    prehashed: Option<(String, String)>,
+) -> Result<PrehashedIngest> {
+    let (media_type, mime_type) =
+        classify_media(incoming_path).ok_or_else(|| anyhow!("Unsupported media: {}", filename))?;
+
+    let file_size = fs::metadata(incoming_path)?.len() as i64;
+    if file_size <= 0 {
+        return Err(anyhow!("Empty file"));
+    }
+
+    let (sha256, sha1_b64) = match prehashed {
+        Some(pair) => pair,
+        None => compute_hashes(incoming_path)?,
+    };
+
+    // Check per-user duplicate first; if duplicate, replace incoming file with 0-byte hardlink
+    let existing_id = db
+        .asset_exists_by_sha256(user_id, &sha256)?
+        .or(db.find_asset_id_by_sha1(user_id, &sha1_b64)?);
+    if let Some(eid) = existing_id {
+        if let Ok(Some(existing)) = db.get_asset(&eid, user_id) {
+            let existing_path = Path::new(&existing.original_path);
+            if existing_path != incoming_path && existing_path.exists() {
+                if fs::remove_file(incoming_path).is_ok() {
+                    let _ = fs::hard_link(existing_path, incoming_path);
+                }
+            }
+        }
+        return Ok(PrehashedIngest::Duplicate(eid));
+    }
+
+    // Extract capture date & dimensions
+    let exif = if media_type == "image" {
+        read_exif(incoming_path)
+    } else {
+        ExifMeta {
+            taken_at: None,
+            camera_make: None,
+            camera_model: None,
+            latitude: None,
+            longitude: None,
+            orientation: 1,
+        }
+    };
+
+    let (width, height, video_taken_at) = if media_type == "video" {
+        let vm = probe_video_meta(incoming_path);
+        (vm.width, vm.height, vm.taken_at)
+    } else {
+        (None, None, None)
+    };
+
+    let taken_at = exif
+        .taken_at
+        .or(video_taken_at)
+        .unwrap_or_else(|| file_mtime_iso(incoming_path));
+
+    // Build Immich-style dated destination: uploads/<user_id>/<YYYY>/<YYYY-MM-DD>/<filename>
+    let (year_str, day_str) = if let Ok(dt) = DateTime::parse_from_rfc3339(&taken_at) {
+        (
+            dt.format("%Y").to_string(),
+            dt.format("%Y-%m-%d").to_string(),
+        )
+    } else {
+        let now = Utc::now();
+        (
+            now.format("%Y").to_string(),
+            now.format("%Y-%m-%d").to_string(),
+        )
+    };
+
+    let dest_dir = config
+        .uploads_dir()
+        .join(user_id)
+        .join(&year_str)
+        .join(&day_str);
+    fs::create_dir_all(&dest_dir)?;
+
+    let mut dest_path = dest_dir.join(filename);
+    if dest_path.exists() {
+        let stem = Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("media");
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bin");
+        let short_id = &Uuid::new_v4().to_string()[..8];
+        dest_path = dest_dir.join(format!("{}-{}.{}", stem, short_id, ext));
+    }
+
+    // Move into dated storage, then leave a 0-byte hardlink in the user's private FTP/WebDAV inbox
+    fs::rename(incoming_path, &dest_path)?;
+    let _ = fs::hard_link(&dest_path, incoming_path);
+
+    let asset = Asset {
+        id: Uuid::new_v4().to_string(),
+        user_id: user_id.to_string(),
+        original_path: dest_path.to_string_lossy().to_string(),
+        thumb_path: None,
+        filename: filename.to_string(),
+        mime_type,
+        media_type: media_type.to_string(),
+        file_size,
+        sha256,
+        sha1_b64: Some(sha1_b64),
+        width,
+        height,
+        taken_at,
+        camera_make: exif.camera_make,
+        camera_model: exif.camera_model,
+        latitude: exif.latitude,
+        longitude: exif.longitude,
+        is_favorite: false,
+        source: "upload".to_string(),
+        device_asset_id: None,
+        device_id: None,
+        created_at: Utc::now().to_rfc3339(),
+    };
+
+    db.insert_asset(&asset)?;
+    Ok(PrehashedIngest::Created(asset))
+}
+
 /// Remove orphaned/aborted partial upload files older than 10 minutes that are not in SQLite.
 pub fn cleanup_orphan_uploads(db: &Database, config: &Config) {
     let known = match db.list_all_original_paths() {

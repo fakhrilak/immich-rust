@@ -61,4 +61,17 @@ impl Config {
     pub fn thumbs_dir(&self) -> PathBuf {
         self.data_dir.join("thumbs")
     }
+
+    pub fn ftp_user_dir(&self, username: &str, user_id: &str) -> PathBuf {
+        let safe: String = username
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let folder = if safe.is_empty() {
+            user_id.to_string()
+        } else {
+            safe
+        };
+        self.data_dir.join("ftp").join(folder)
+    }
 }
