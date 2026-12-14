@@ -49,6 +49,10 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
           <span>Videos</span>
         </button>
+        <button class="nav-item" data-view="sync">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
+          <span>Sync</span>
+        </button>
 
         <div class="nav-divider">Library</div>
 
@@ -154,6 +158,72 @@
           </div>
         </section>
 
+        <!-- Sync & Remainder Checker -->
+        <section id="view-sync" class="view-section hidden">
+          <div class="page-pad">
+            <div class="section-header">
+              <div>
+                <h2>Sync &amp; Remainder</h2>
+                <p class="muted" style="margin:4px 0 0;font-size:0.84rem;">Pilih foto/video dari HP atau laptop untuk cek mana yang belum tersync ke akun <strong id="sync-user-label">-</strong>.</p>
+              </div>
+              <label class="btn-primary sync-pick-btn">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>Pilih Foto / Video</span>
+                <input id="sync-file-input" type="file" multiple accept="image/*,video/*" hidden />
+              </label>
+            </div>
+
+            <div class="sync-summary-grid">
+              <div class="metric-card">
+                <div class="metric-label">Sudah di Server</div>
+                <div id="sync-cloud-total" class="metric-value">-</div>
+                <div class="metric-sub muted">Total media akun ini</div>
+              </div>
+              <div class="metric-card accent-amber">
+                <div class="metric-label">Remainder (Belum Sync)</div>
+                <div id="sync-rem-count" class="metric-value">0</div>
+                <div id="sync-rem-size" class="metric-sub muted">0 B</div>
+              </div>
+              <div class="metric-card accent-green">
+                <div class="metric-label">Sudah Tersync</div>
+                <div id="sync-done-count" class="metric-value">0</div>
+                <div class="metric-sub muted">Otomatis dilewati</div>
+              </div>
+            </div>
+
+            <div id="sync-scan-progress" class="panel hidden" style="margin-top:14px;">
+              <div class="upload-bar-top">
+                <span id="sync-scan-label">Memeriksa checksum file...</span>
+                <span id="sync-scan-pct" class="muted">0%</span>
+              </div>
+              <div class="progress-track"><div id="sync-scan-bar" class="progress-fill"></div></div>
+            </div>
+
+            <div id="sync-toolbar" class="sync-toolbar hidden">
+              <div class="sync-filters">
+                <button class="filter-pill active" data-sync-filter="unsynced">Belum Sync (<span id="f-unsynced">0</span>)</button>
+                <button class="filter-pill" data-sync-filter="synced">Sudah Sync (<span id="f-synced">0</span>)</button>
+                <button class="filter-pill" data-sync-filter="all">Semua (<span id="f-all">0</span>)</button>
+              </div>
+              <div class="sync-actions">
+                <button id="sync-select-all" class="btn-ghost small">Pilih Semua</button>
+                <button id="sync-clear-btn" class="btn-ghost small">Bersihkan</button>
+                <button id="sync-start-btn" class="btn-primary small">Sync Terpilih (0)</button>
+              </div>
+            </div>
+
+            <div id="sync-list" class="sync-list"></div>
+
+            <div id="sync-empty" class="empty-state">
+              <div class="empty-icon">
+                <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
+              </div>
+              <h3>Cek Remainder Foto &amp; Video</h3>
+              <p class="muted">Klik <strong>Pilih Foto / Video</strong> di atas. Browser akan mengecek SHA-1 secara lokal tanpa upload ulang file yang sudah ada di server.</p>
+            </div>
+          </div>
+        </section>
+
         <!-- Albums -->
         <section id="view-albums" class="view-section hidden">
           <div class="page-pad">
@@ -239,9 +309,9 @@
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
         <span>Videos</span>
       </button>
-      <button class="nav-item" data-view="favorites">
-        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
-        <span>Favorites</span>
+      <button class="nav-item" data-view="sync">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
+        <span>Sync</span>
       </button>
       <button class="nav-item" data-view="albums">
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>

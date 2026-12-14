@@ -164,11 +164,15 @@ function switchView(view) {
     "hidden",
     !["timeline", "favorites", "videos"].includes(view)
   );
+  $("view-sync").classList.toggle("hidden", view !== "sync");
   $("view-albums").classList.toggle("hidden", view !== "albums");
   $("view-library").classList.toggle("hidden", view !== "library");
 
   if (["timeline", "favorites", "videos"].includes(view)) {
     loadAssets();
+  } else if (view === "sync") {
+    loadStats();
+    $("sync-user-label").textContent = state.user?.username || "-";
   } else if (view === "albums") {
     loadAlbums();
   } else if (view === "library") {
@@ -184,6 +188,8 @@ async function loadStats() {
     $("stats-box").textContent = `${countsText} (${formatBytes(s.total_bytes)})`;
     $("m-storage").textContent = formatBytes(s.total_bytes);
     $("m-counts").textContent = countsText;
+    const syncCloud = $("sync-cloud-total");
+    if (syncCloud) syncCloud.textContent = String((s.total_images || 0) + (s.total_videos || 0));
 
     if (s.sys_mem_total_bytes > 0) {
       const pct = Math.min(100, Math.round((s.sys_mem_used_bytes / s.sys_mem_total_bytes) * 100));
@@ -671,6 +677,388 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "ArrowLeft" && state.lightboxIdx > 0) openLightbox(state.lightboxIdx - 1);
   if (e.key === "ArrowRight" && state.lightboxIdx < state.assets.length - 1)
     openLightbox(state.lightboxIdx + 1);
+});
+
+// ========================
+// Sync & Remainder Checker (Streaming SHA-1 + /api/assets/bulk-upload-check)
+// ========================
+const syncState = {
+  items: [], // { id, file, sha1, status: 'unsynced'|'synced'|'uploading'|'error', selected, progress, thumbUrl, error }
+  filter: "unsynced",
+  running: false,
+};
+
+// Pure-JS streaming SHA-1 (4 MB chunks) so 500MB+ videos on iPhone Safari use <5 MB RAM
+async function computeFileSha1Base64(file) {
+  let h0 = 0x67452301 | 0;
+  let h1 = 0xefcdab89 | 0;
+  let h2 = 0x98badcfe | 0;
+  let h3 = 0x10325476 | 0;
+  let h4 = 0xc3d2e1f0 | 0;
+  const w = new Int32Array(80);
+  const block = new Uint8Array(64);
+  let blockLen = 0;
+  let totalBytes = 0;
+
+  function processBlock(buf, off) {
+    for (let i = 0; i < 16; i++) {
+      w[i] =
+        (buf[off + i * 4] << 24) |
+        (buf[off + i * 4 + 1] << 16) |
+        (buf[off + i * 4 + 2] << 8) |
+        buf[off + i * 4 + 3];
+    }
+    for (let i = 16; i < 80; i++) {
+      const n = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = (n << 1) | (n >>> 31);
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const temp = (((a << 5) | (a >>> 27)) + f + e + k + w[i]) | 0;
+      e = d; d = c; c = (b << 30) | (b >>> 2); b = a; a = temp;
+    }
+    h0 = (h0 + a) | 0;
+    h1 = (h1 + b) | 0;
+    h2 = (h2 + c) | 0;
+    h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0;
+  }
+
+  function update(bytes) {
+    totalBytes += bytes.length;
+    let offset = 0;
+    if (blockLen > 0) {
+      const take = Math.min(64 - blockLen, bytes.length);
+      block.set(bytes.subarray(0, take), blockLen);
+      blockLen += take;
+      offset += take;
+      if (blockLen === 64) {
+        processBlock(block, 0);
+        blockLen = 0;
+      }
+    }
+    while (offset + 64 <= bytes.length) {
+      processBlock(bytes, offset);
+      offset += 64;
+    }
+    if (offset < bytes.length) {
+      block.set(bytes.subarray(offset), 0);
+      blockLen = bytes.length - offset;
+    }
+  }
+
+  // Fast path for smaller files on HTTPS via native WebCrypto
+  if (file.size <= 32 * 1024 * 1024 && window.crypto?.subtle) {
+    const ab = await file.arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-1", ab));
+    let bin = "";
+    for (let i = 0; i < digest.length; i++) bin += String.fromCharCode(digest[i]);
+    return btoa(bin);
+  }
+
+  const CHUNK = 4 * 1024 * 1024;
+  for (let pos = 0; pos < file.size; pos += CHUNK) {
+    const slice = file.slice(pos, Math.min(pos + CHUNK, file.size));
+    const ab = await slice.arrayBuffer();
+    update(new Uint8Array(ab));
+  }
+
+  // Finalize SHA-1 padding
+  const totalBitsHi = Math.floor(totalBytes / 0x20000000);
+  const totalBitsLo = (totalBytes << 3) >>> 0;
+  block[blockLen++] = 0x80;
+  if (blockLen > 56) {
+    block.fill(0, blockLen, 64);
+    processBlock(block, 0);
+    blockLen = 0;
+  }
+  block.fill(0, blockLen, 56);
+  const dv = new DataView(block.buffer);
+  dv.setUint32(56, totalBitsHi, false);
+  dv.setUint32(60, totalBitsLo, false);
+  processBlock(block, 0);
+
+  const out = new Uint8Array(20);
+  const outDv = new DataView(out.buffer);
+  outDv.setInt32(0, h0, false);
+  outDv.setInt32(4, h1, false);
+  outDv.setInt32(8, h2, false);
+  outDv.setInt32(12, h3, false);
+  outDv.setInt32(16, h4, false);
+  let bin = "";
+  for (let i = 0; i < 20; i++) bin += String.fromCharCode(out[i]);
+  return btoa(bin);
+}
+
+function renderSyncView() {
+  const unsynced = syncState.items.filter((i) => i.status === "unsynced" || i.status === "uploading" || i.status === "error");
+  const synced = syncState.items.filter((i) => i.status === "synced");
+  const selected = unsynced.filter((i) => i.selected);
+  const remBytes = unsynced.reduce((acc, i) => acc + i.file.size, 0);
+
+  $("sync-rem-count").textContent = String(unsynced.length);
+  $("sync-rem-size").textContent = formatBytes(remBytes);
+  $("sync-done-count").textContent = String(synced.length);
+
+  $("f-unsynced").textContent = String(unsynced.length);
+  $("f-synced").textContent = String(synced.length);
+  $("f-all").textContent = String(syncState.items.length);
+
+  $("sync-toolbar").classList.toggle("hidden", syncState.items.length === 0);
+  $("sync-empty").classList.toggle("hidden", syncState.items.length > 0);
+  const startBtn = $("sync-start-btn");
+  startBtn.textContent = syncState.running
+    ? "Menyinkronkan..."
+    : `Sync Terpilih (${selected.length})`;
+  startBtn.disabled = syncState.running || selected.length === 0;
+
+  const list = $("sync-list");
+  list.innerHTML = "";
+  const visible = syncState.items.filter((item) => {
+    if (syncState.filter === "unsynced") return item.status !== "synced";
+    if (syncState.filter === "synced") return item.status === "synced";
+    return true;
+  });
+
+  for (const item of visible) {
+    const row = document.createElement("div");
+    row.className = `sync-item ${item.status === "synced" ? "is-synced" : ""}`;
+    row.dataset.syncId = item.id;
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "sync-check";
+    cb.checked = item.selected;
+    cb.disabled = item.status === "synced" || syncState.running;
+    cb.addEventListener("change", () => {
+      item.selected = cb.checked;
+      renderSyncView();
+    });
+    row.appendChild(cb);
+
+    const thumb = document.createElement("div");
+    thumb.className = "sync-thumb";
+    if (item.thumbUrl) {
+      const img = document.createElement("img");
+      img.src = item.thumbUrl;
+      thumb.appendChild(img);
+    } else {
+      thumb.textContent = item.file.type.startsWith("video/") ? "VID" : "IMG";
+    }
+    row.appendChild(thumb);
+
+    const info = document.createElement("div");
+    info.className = "sync-info";
+    const nameEl = document.createElement("div");
+    nameEl.className = "sync-name";
+    nameEl.textContent = item.file.name;
+    const metaEl = document.createElement("div");
+    metaEl.className = "sync-meta";
+    metaEl.textContent = item.error
+      ? `${formatBytes(item.file.size)} · ${item.error}`
+      : formatBytes(item.file.size);
+    info.appendChild(nameEl);
+    info.appendChild(metaEl);
+
+    if (item.status === "uploading") {
+      const track = document.createElement("div");
+      track.className = "sync-mini-track";
+      const fill = document.createElement("div");
+      fill.className = "sync-mini-fill";
+      fill.style.width = `${item.progress}%`;
+      track.appendChild(fill);
+      info.appendChild(track);
+    }
+    row.appendChild(info);
+
+    const badge = document.createElement("span");
+    badge.className = `sync-badge ${item.status}`;
+    if (item.status === "synced") badge.textContent = "Synced ✓";
+    else if (item.status === "uploading") badge.textContent = `${item.progress}%`;
+    else if (item.status === "error") badge.textContent = "Gagal";
+    else badge.textContent = "Belum Sync";
+    row.appendChild(badge);
+
+    list.appendChild(row);
+  }
+}
+
+document.querySelectorAll("[data-sync-filter]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    syncState.filter = btn.dataset.syncFilter;
+    document.querySelectorAll("[data-sync-filter]").forEach((b) =>
+      b.classList.toggle("active", b === btn)
+    );
+    renderSyncView();
+  });
+});
+
+$("sync-select-all").addEventListener("click", () => {
+  const unsynced = syncState.items.filter((i) => i.status !== "synced");
+  const allSelected = unsynced.every((i) => i.selected);
+  unsynced.forEach((i) => (i.selected = !allSelected));
+  renderSyncView();
+});
+
+$("sync-clear-btn").addEventListener("click", () => {
+  if (syncState.running) return;
+  syncState.items.forEach((i) => {
+    if (i.thumbUrl) URL.revokeObjectURL(i.thumbUrl);
+  });
+  syncState.items = [];
+  renderSyncView();
+});
+
+$("sync-file-input").addEventListener("change", async (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = "";
+  if (!files.length) return;
+
+  const progBox = $("sync-scan-progress");
+  const progLabel = $("sync-scan-label");
+  const progPct = $("sync-scan-pct");
+  const progBar = $("sync-scan-bar");
+  progBox.classList.remove("hidden");
+
+  const batch = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const pct = Math.round(((i + 1) / files.length) * 100);
+    progLabel.textContent = `Memeriksa ${i + 1}/${files.length}: ${f.name}`;
+    progPct.textContent = `${pct}%`;
+    progBar.style.width = `${pct}%`;
+
+    const sha1 = await computeFileSha1Base64(f);
+    const id = `local-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`;
+    const thumbUrl = f.type.startsWith("image/") && f.size < 25 * 1024 * 1024 ? URL.createObjectURL(f) : null;
+    batch.push({ id, file: f, sha1, thumbUrl });
+  }
+
+  progLabel.textContent = "Mencocokkan dengan server...";
+  try {
+    const check = await api("/api/assets/bulk-upload-check", {
+      method: "POST",
+      body: JSON.stringify({
+        assets: batch.map((b) => ({ id: b.id, checksum: b.sha1 })),
+      }),
+    });
+    const resultMap = new Map((check.results || []).map((r) => [r.id, r]));
+    const existingHashes = new Set(syncState.items.map((x) => x.sha1));
+
+    let addedUnsynced = 0;
+    let addedSynced = 0;
+    for (const b of batch) {
+      if (existingHashes.has(b.sha1)) {
+        if (b.thumbUrl) URL.revokeObjectURL(b.thumbUrl);
+        continue;
+      }
+      existingHashes.add(b.sha1);
+      const res = resultMap.get(b.id);
+      const isSynced = res && res.action === "reject";
+      if (isSynced) addedSynced++;
+      else addedUnsynced++;
+      syncState.items.push({
+        id: b.id,
+        file: b.file,
+        sha1: b.sha1,
+        status: isSynced ? "synced" : "unsynced",
+        selected: !isSynced,
+        progress: 0,
+        thumbUrl: b.thumbUrl,
+        error: null,
+      });
+    }
+    showToast(`Hasil cek: ${addedUnsynced} belum sync, ${addedSynced} sudah ada`);
+  } catch (err) {
+    showToast("Gagal cek server: " + err.message);
+  } finally {
+    progBox.classList.add("hidden");
+    renderSyncView();
+  }
+});
+
+function uploadSingleAssetXhr(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("deviceAssetId", `web-${file.name}-${file.size}`);
+    fd.append("deviceId", "web-sync");
+    fd.append("fileCreatedAt", new Date(file.lastModified || Date.now()).toISOString());
+    fd.append("assetData", file, file.name);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/assets");
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.round((ev.loaded / ev.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error(xhr.responseText || `HTTP ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("Network error"));
+    xhr.send(fd);
+  });
+}
+
+$("sync-start-btn").addEventListener("click", async () => {
+  const queue = syncState.items.filter((i) => i.selected && i.status !== "synced");
+  if (!queue.length || syncState.running) return;
+  syncState.running = true;
+  renderSyncView();
+
+  let wakeLock = null;
+  try {
+    if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen");
+  } catch {}
+
+  let okCount = 0;
+  let failCount = 0;
+  for (const item of queue) {
+    item.status = "uploading";
+    item.progress = 0;
+    item.error = null;
+    renderSyncView();
+    try {
+      await uploadSingleAssetXhr(item.file, (pct) => {
+        item.progress = pct;
+        const row = document.querySelector(`.sync-item[data-sync-id="${item.id}"]`);
+        if (row) {
+          const fill = row.querySelector(".sync-mini-fill");
+          const badge = row.querySelector(".sync-badge");
+          if (fill) fill.style.width = `${pct}%`;
+          if (badge) badge.textContent = `${pct}%`;
+        }
+      });
+      item.status = "synced";
+      item.selected = false;
+      item.progress = 100;
+      okCount++;
+    } catch (err) {
+      item.status = "error";
+      item.error = err.message;
+      failCount++;
+    }
+    renderSyncView();
+  }
+
+  if (wakeLock) {
+    try { await wakeLock.release(); } catch {}
+  }
+  syncState.running = false;
+  renderSyncView();
+  loadStats();
+  showToast(
+    failCount > 0
+      ? `Sync selesai: ${okCount} berhasil, ${failCount} gagal`
+      : `Semua ${okCount} file berhasil disync!`
+  );
 });
 
 init();

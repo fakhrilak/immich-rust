@@ -480,6 +480,136 @@ button, .upload-label, select {
 }
 .empty-state h3 { color: var(--text); margin: 0 0 6px; font-weight: 600; }
 
+/* Sync & Remainder Checker */
+.sync-pick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.sync-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+.metric-card.accent-amber { border-color: rgba(245, 158, 11, 0.35); }
+.metric-card.accent-amber .metric-value { color: #fbbf24; }
+.metric-card.accent-green { border-color: rgba(34, 197, 94, 0.35); }
+.metric-card.accent-green .metric-value { color: #4ade80; }
+
+.sync-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0 12px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.sync-filters, .sync-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.filter-pill {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.filter-pill.active {
+  background: rgba(66, 80, 175, 0.25);
+  border-color: var(--accent);
+  color: #fff;
+}
+.sync-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sync-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.sync-item.is-synced { opacity: 0.65; }
+.sync-check {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.sync-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--surface-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.sync-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.sync-info { flex: 1; min-width: 0; }
+.sync-name {
+  font-size: 0.88rem;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sync-meta { font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+.sync-mini-track {
+  height: 4px;
+  background: var(--surface-2);
+  border-radius: 99px;
+  margin-top: 6px;
+  overflow: hidden;
+}
+.sync-mini-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 0.15s linear;
+}
+.sync-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.sync-badge.unsynced { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+.sync-badge.synced { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
+.sync-badge.uploading { background: rgba(66, 80, 175, 0.28); color: #a5b8ff; }
+.sync-badge.error { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+
+@media (max-width: 768px) {
+  .sync-summary-grid { grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .sync-summary-grid .metric-card { padding: 12px 10px; }
+  .sync-summary-grid .metric-value { font-size: 1.15rem; }
+  .sync-toolbar { flex-direction: column; align-items: stretch; }
+  .sync-actions { justify-content: space-between; }
+}
+
 /* Telemetry Dashboard (Enterprise Cards) */
 .telemetry-grid {
   display: grid;
