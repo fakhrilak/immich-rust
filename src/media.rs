@@ -437,10 +437,14 @@ pub fn ingest_file_with_meta(
     )
 }
 
+pub enum PrehashedIngest {
+    Created(Asset),
+    Duplicate(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_file_prehashed(
     db: &Database,
-    config: &Config,
     user_id: &str,
     file_path: &Path,
     filename: &str,
@@ -452,14 +456,15 @@ pub fn ingest_file_prehashed(
     file_size: i64,
     sha256: String,
     sha1_b64: String,
-) -> Result<Option<Asset>> {
+) -> Result<PrehashedIngest> {
     let (media_type, mime_type) =
         classify_media(file_path).ok_or_else(|| anyhow!("Unsupported media file: {}", filename))?;
 
-    if db.asset_exists_by_sha256(user_id, &sha256)?.is_some()
-        || db.find_asset_id_by_sha1(user_id, &sha1_b64)?.is_some()
-    {
-        return Ok(None);
+    if let Some(existing_id) = db.asset_exists_by_sha256(user_id, &sha256)? {
+        return Ok(PrehashedIngest::Duplicate(existing_id));
+    }
+    if let Some(existing_id) = db.find_asset_id_by_sha1(user_id, &sha1_b64)? {
+        return Ok(PrehashedIngest::Duplicate(existing_id));
     }
 
     let id = Uuid::new_v4().to_string();
@@ -507,35 +512,50 @@ pub fn ingest_file_prehashed(
     };
 
     db.insert_asset(&asset)?;
-    Ok(Some(asset))
+    Ok(PrehashedIngest::Created(asset))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ingest_file_fast(
-    db: &Database,
-    config: &Config,
-    user_id: &str,
-    file_path: &Path,
-    filename: &str,
-    source: &str,
-    device_asset_id: Option<String>,
-    device_id: Option<String>,
-    taken_at_override: Option<String>,
-    is_favorite: bool,
-) -> Result<Option<Asset>> {
-    ingest_file_inner(
-        db,
-        config,
-        user_id,
-        file_path,
-        filename,
-        source,
-        device_asset_id,
-        device_id,
-        taken_at_override,
-        is_favorite,
-        false,
-    )
+/// Remove orphaned/aborted partial upload files older than 10 minutes that are not in SQLite.
+pub fn cleanup_orphan_uploads(db: &Database, config: &Config) {
+    let known = match db.list_all_original_paths() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let uploads_root = config.uploads_dir();
+    let now = std::time::SystemTime::now();
+    let mut removed_count: u64 = 0;
+    let mut freed_bytes: u64 = 0;
+
+    for entry in WalkDir::new(&uploads_root).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let path_str = path.to_string_lossy();
+        if known.contains(path_str.as_ref()) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let age_ok = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|d| d.as_secs() > 600)
+                .unwrap_or(false);
+            if age_ok && fs::remove_file(path).is_ok() {
+                removed_count += 1;
+                freed_bytes += meta.len();
+            }
+        }
+    }
+
+    if removed_count > 0 {
+        info!(
+            "Cleaned up {} orphaned partial uploads ({:.1} MB freed)",
+            removed_count,
+            freed_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

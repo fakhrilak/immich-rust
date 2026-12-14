@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ use crate::auth::AuthUser;
 use crate::db::{Album, Asset, User};
 use crate::media::{
     bytes_to_base64, classify_media, ensure_asset_thumbnail, ingest_file_prehashed,
-    probe_video_meta,
+    probe_video_meta, PrehashedIngest,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -504,11 +504,20 @@ async fn immich_upload_asset(
     let mut sha256_hex = String::new();
     let mut sha1_b64 = String::new();
 
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-    {
+    let started = std::time::Instant::now();
+    loop {
+        let next_res = multipart.next_field().await;
+        let mut field = match next_res {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                if let Some(ref p) = saved_path {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+                warn!("Mobile upload multipart error ({}): {}", original_filename, e);
+                return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            }
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "deviceAssetId" => {
@@ -556,25 +565,49 @@ async fn immich_upload_asset(
                     .unwrap_or_else(|| "jpg".to_string());
 
                 let dest_path = user_upload_dir.join(format!("{}.{}", Uuid::new_v4(), ext));
-                let mut out_file = File::create(&dest_path)
+                let out_file = File::create(&dest_path)
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                // 256 KB buffer avoids thousands of tiny blocking write() syscalls on RPi microSD
+                let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
 
                 // Compute SHA-256 & SHA-1 on the fly while streaming chunks to disk
                 // so large 500MB+ videos return 201 Created immediately with zero re-read!
                 let mut h256 = Sha256::new();
                 let mut h1 = Sha1::new();
                 let mut total: i64 = 0;
-                while let Ok(Some(chunk)) = field.chunk().await {
-                    h256.update(&chunk);
-                    h1.update(&chunk);
-                    total += chunk.len() as i64;
-                    out_file
-                        .write_all(&chunk)
-                        .await
-                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            h256.update(&chunk);
+                            h1.update(&chunk);
+                            total += chunk.len() as i64;
+                            if let Err(e) = writer.write_all(&chunk).await {
+                                drop(writer);
+                                let _ = tokio::fs::remove_file(&dest_path).await;
+                                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            drop(writer);
+                            let _ = tokio::fs::remove_file(&dest_path).await;
+                            warn!(
+                                "Mobile upload stream aborted for {} after {:.1} MB ({:.1}s): {}",
+                                original_filename,
+                                total as f64 / (1024.0 * 1024.0),
+                                started.elapsed().as_secs_f64(),
+                                e
+                            );
+                            return Err((StatusCode::BAD_REQUEST, e.to_string()));
+                        }
+                    }
                 }
-                let _ = out_file.flush().await;
+                if let Err(e) = writer.flush().await {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&dest_path).await;
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+                }
                 uploaded_size = total;
                 sha256_hex = hex::encode(h256.finalize());
                 sha1_b64 = bytes_to_base64(&h1.finalize());
@@ -594,7 +627,6 @@ async fn immich_upload_asset(
     }
 
     let db = state.db.clone();
-    let cfg = state.config.clone();
     let uid = user.id.clone();
     let p = dest_path.clone();
     let fname = original_filename.clone();
@@ -602,7 +634,6 @@ async fn immich_upload_asset(
     let ingested = tokio::task::spawn_blocking(move || {
         ingest_file_prehashed(
             &db,
-            &cfg,
             &uid,
             &p,
             &fname,
@@ -619,9 +650,15 @@ async fn immich_upload_asset(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let elapsed = started.elapsed().as_secs_f64();
+    let size_mb = uploaded_size as f64 / (1024.0 * 1024.0);
+
     match ingested {
-        Ok(Some(asset)) => {
-            info!("Mobile upload created: {} ({})", asset.filename, asset.id);
+        Ok(PrehashedIngest::Created(asset)) => {
+            info!(
+                "Mobile upload created: {} ({:.1} MB in {:.1}s, id={})",
+                asset.filename, size_mb, elapsed, asset.id
+            );
             // Generate thumbnail & video metadata asynchronously so mobile upload never times out
             let bg_db = state.db.clone();
             let bg_cfg = state.config.clone();
@@ -650,11 +687,15 @@ async fn immich_upload_asset(
             )
                 .into_response())
         }
-        Ok(None) => {
+        Ok(PrehashedIngest::Duplicate(existing_id)) => {
             let _ = tokio::fs::remove_file(&dest_path).await;
+            info!(
+                "Mobile upload duplicate: {} ({:.1} MB in {:.1}s, existing_id={})",
+                original_filename, size_mb, elapsed, existing_id
+            );
             Ok((
                 StatusCode::OK,
-                Json(json!({ "id": Uuid::new_v4().to_string(), "status": "duplicate" })),
+                Json(json!({ "id": existing_id, "status": "duplicate" })),
             )
                 .into_response())
         }

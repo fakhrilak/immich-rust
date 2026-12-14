@@ -60,6 +60,7 @@ async fn async_main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let _ = tokio::task::spawn_blocking(move || {
+                media::cleanup_orphan_uploads(&bf_db, &bf_cfg);
                 media::backfill_missing_thumbnails(&bf_db, &bf_cfg);
             })
             .await;

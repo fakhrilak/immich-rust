@@ -15,8 +15,7 @@ Environment=IMMICH_RS_MAX_UPLOAD_MB=4096
 Environment=MALLOC_ARENA_MAX=2
 Restart=on-failure
 RestartSec=5
-MemoryHigh=160M
-MemoryMax=256M
+MemoryMax=650M
 
 [Install]
 WantedBy=multi-user.target

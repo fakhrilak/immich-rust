@@ -519,6 +519,17 @@ impl Database {
         Ok(out)
     }
 
+    pub fn list_all_original_paths(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT original_path FROM assets")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for r in rows {
+            out.insert(r?);
+        }
+        Ok(out)
+    }
+
     pub fn list_assets_missing_thumbs(&self, limit: i64) -> Result<Vec<Asset>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
