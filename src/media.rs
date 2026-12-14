@@ -438,6 +438,79 @@ pub fn ingest_file_with_meta(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn ingest_file_prehashed(
+    db: &Database,
+    config: &Config,
+    user_id: &str,
+    file_path: &Path,
+    filename: &str,
+    source: &str,
+    device_asset_id: Option<String>,
+    device_id: Option<String>,
+    taken_at_override: Option<String>,
+    is_favorite: bool,
+    file_size: i64,
+    sha256: String,
+    sha1_b64: String,
+) -> Result<Option<Asset>> {
+    let (media_type, mime_type) =
+        classify_media(file_path).ok_or_else(|| anyhow!("Unsupported media file: {}", filename))?;
+
+    if db.asset_exists_by_sha256(user_id, &sha256)?.is_some()
+        || db.find_asset_id_by_sha1(user_id, &sha1_b64)?.is_some()
+    {
+        return Ok(None);
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let exif = if media_type == "image" {
+        read_exif(file_path)
+    } else {
+        ExifMeta {
+            taken_at: None,
+            camera_make: None,
+            camera_model: None,
+            latitude: None,
+            longitude: None,
+            orientation: 1,
+        }
+    };
+
+    let taken_at = exif
+        .taken_at
+        .or(taken_at_override)
+        .unwrap_or_else(|| file_mtime_iso(file_path));
+
+    let asset = Asset {
+        id,
+        user_id: user_id.to_string(),
+        original_path: file_path.to_string_lossy().to_string(),
+        thumb_path: None,
+        filename: filename.to_string(),
+        mime_type,
+        media_type: media_type.to_string(),
+        file_size,
+        sha256,
+        sha1_b64: Some(sha1_b64),
+        width: None,
+        height: None,
+        taken_at,
+        camera_make: exif.camera_make,
+        camera_model: exif.camera_model,
+        latitude: exif.latitude,
+        longitude: exif.longitude,
+        is_favorite,
+        source: source.to_string(),
+        device_asset_id,
+        device_id,
+        created_at: Utc::now().to_rfc3339(),
+    };
+
+    db.insert_asset(&asset)?;
+    Ok(Some(asset))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_file_fast(
     db: &Database,
     config: &Config,

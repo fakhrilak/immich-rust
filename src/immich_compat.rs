@@ -21,8 +21,11 @@ use uuid::Uuid;
 use crate::auth::AuthUser;
 use crate::db::{Album, Asset, User};
 use crate::media::{
-    classify_media, ensure_asset_thumbnail, ingest_file_fast, probe_video_meta,
+    bytes_to_base64, classify_media, ensure_asset_thumbnail, ingest_file_prehashed,
+    probe_video_meta,
 };
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use crate::routes::{read_linux_system_stats, serve_original, serve_thumb};
 use crate::AppState;
 
@@ -497,6 +500,9 @@ async fn immich_upload_asset(
     let mut is_favorite = false;
     let mut saved_path: Option<PathBuf> = None;
     let mut original_filename = String::from("upload.jpg");
+    let mut uploaded_size: i64 = 0;
+    let mut sha256_hex = String::new();
+    let mut sha1_b64 = String::new();
 
     while let Some(mut field) = multipart
         .next_field()
@@ -554,13 +560,24 @@ async fn immich_upload_asset(
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+                // Compute SHA-256 & SHA-1 on the fly while streaming chunks to disk
+                // so large 500MB+ videos return 201 Created immediately with zero re-read!
+                let mut h256 = Sha256::new();
+                let mut h1 = Sha1::new();
+                let mut total: i64 = 0;
                 while let Ok(Some(chunk)) = field.chunk().await {
+                    h256.update(&chunk);
+                    h1.update(&chunk);
+                    total += chunk.len() as i64;
                     out_file
                         .write_all(&chunk)
                         .await
                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 }
                 let _ = out_file.flush().await;
+                uploaded_size = total;
+                sha256_hex = hex::encode(h256.finalize());
+                sha1_b64 = bytes_to_base64(&h1.finalize());
                 saved_path = Some(dest_path);
             }
             _ => {}
@@ -583,7 +600,7 @@ async fn immich_upload_asset(
     let fname = original_filename.clone();
 
     let ingested = tokio::task::spawn_blocking(move || {
-        ingest_file_fast(
+        ingest_file_prehashed(
             &db,
             &cfg,
             &uid,
@@ -594,6 +611,9 @@ async fn immich_upload_asset(
             device_id,
             file_created_at,
             is_favorite,
+            uploaded_size,
+            sha256_hex,
+            sha1_b64,
         )
     })
     .await
