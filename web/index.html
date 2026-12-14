@@ -67,14 +67,20 @@
         <div class="storage-label">Storage</div>
         <div id="stats-box" class="stats-box muted">Loading...</div>
         <div class="mem-widget">
-          <div class="storage-label">Memory</div>
-          <div id="mem-app" class="muted" style="font-size:0.75rem;margin-bottom:4px;">immich-rs: -</div>
+          <div class="mem-row">
+            <span class="storage-label">💾 Memory</span>
+            <span id="mem-pct" class="muted" style="font-size:0.73rem;">-</span>
+          </div>
           <div class="mem-track"><div id="mem-bar" class="mem-fill"></div></div>
-          <div id="mem-sys" class="muted" style="font-size:0.73rem;margin:3px 0 8px;">Pi RAM: -</div>
-          <div class="storage-label">CPU</div>
-          <div id="cpu-badge" class="muted" style="font-size:0.75rem;margin-bottom:8px;">-</div>
-          <div class="storage-label">Temperature</div>
-          <div id="temp-badge" class="muted" style="font-size:0.75rem;">-</div>
+          <div id="mem-sys" class="muted" style="font-size:0.73rem;margin:3px 0 8px;">-</div>
+          <div class="mem-row" style="margin-bottom:4px;">
+            <span class="storage-label">⚡ CPU</span>
+            <span id="cpu-badge" class="muted" style="font-size:0.75rem;">-</span>
+          </div>
+          <div class="mem-row">
+            <span class="storage-label">🌡 Temp</span>
+            <span id="temp-badge" class="muted" style="font-size:0.75rem;">-</span>
+          </div>
         </div>
         <div class="user-row">
           <span id="user-badge" class="user-badge"></span>

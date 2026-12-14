@@ -177,12 +177,10 @@ async function loadStats() {
   try {
     const s = await api("/api/stats");
     $("stats-box").textContent = `${s.total_images} photos · ${s.total_videos} videos (${formatBytes(s.total_bytes)})`;
-    if (s.app_rss_bytes !== undefined) {
-      $("mem-app").textContent = `immich-rs: ${formatBytes(s.app_rss_bytes)}`;
-    }
     if (s.sys_mem_total_bytes > 0) {
       const pct = Math.min(100, Math.round((s.sys_mem_used_bytes / s.sys_mem_total_bytes) * 100));
-      $("mem-sys").textContent = `Pi RAM: ${formatBytes(s.sys_mem_used_bytes)} / ${formatBytes(s.sys_mem_total_bytes)} (${pct}%)`;
+      $("mem-pct").textContent = `${pct}%`;
+      $("mem-sys").textContent = `${formatBytes(s.sys_mem_used_bytes)} / ${formatBytes(s.sys_mem_total_bytes)}`;
       const bar = $("mem-bar");
       bar.style.width = `${pct}%`;
       bar.style.background = pct >= 85 ? "#ef4444" : pct >= 65 ? "#f59e0b" : "#22c55e";

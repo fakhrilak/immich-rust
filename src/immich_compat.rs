@@ -388,21 +388,28 @@ async fn server_storage(State(state): State<AppState>) -> impl IntoResponse {
         0.0
     };
 
-    let (app_rss, mem_total, mem_avail, cpu_temp, cpu_pct) = read_linux_system_stats();
+    let (_app_rss, mem_total, mem_avail, cpu_temp, cpu_pct) = read_linux_system_stats();
     let mem_used_mb = mem_total.saturating_sub(mem_avail) / (1024 * 1024);
     let mem_total_mb = mem_total / (1024 * 1024);
-    let app_mb = app_rss / (1024 * 1024);
+    let mem_pct = if mem_total > 0 {
+        ((mem_total.saturating_sub(mem_avail) as f64 / mem_total as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
 
     let mut lines = vec![
         format_gib(disk_size_raw),
-        format!("Memory: {}M / {}M (app {}M)", mem_used_mb, mem_total_mb, app_mb),
+        "──────────────────".to_string(),
+        format!("💾 RAM   {}M / {}M ({}%)", mem_used_mb, mem_total_mb, mem_pct),
     ];
     if let Some(c) = cpu_pct {
-        lines.push(format!("CPU: {:.0}%", c));
+        lines.push(format!("⚡ CPU   {:.0}%", c));
     }
     if let Some(t) = cpu_temp {
-        lines.push(format!("Temp: {:.1}°C", t));
+        lines.push(format!("🌡 Temp  {:.1}°C", t));
     }
+    lines.push("──────────────────".to_string());
+    lines.push(format!("📊 {:.1}%", pct));
 
     Json(json!({
         "diskSize": lines.join("\n"),
