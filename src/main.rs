@@ -22,8 +22,16 @@ pub struct AppState {
     pub thumb_sem: Arc<Semaphore>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -42,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         config: config.clone(),
         scan_lock: Arc::new(Mutex::new(())),
-        thumb_sem: Arc::new(Semaphore::new(2)),
+        thumb_sem: Arc::new(Semaphore::new(1)),
     };
 
     // Gentle background backfill for any existing videos/HEIC missing thumbnails

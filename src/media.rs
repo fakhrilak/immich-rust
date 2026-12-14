@@ -265,6 +265,8 @@ pub fn generate_video_thumbnail(src: &Path, thumb_dest: &Path) -> bool {
     let status = Command::new("ffmpeg")
         .args([
             "-y",
+            "-threads",
+            "1",
             "-loglevel",
             "error",
             "-ss",
@@ -274,9 +276,9 @@ pub fn generate_video_thumbnail(src: &Path, thumb_dest: &Path) -> bool {
             "-vframes",
             "1",
             "-vf",
-            "thumbnail=n=30,scale='min(480,iw)':-2",
+            "thumbnail=n=15,scale='min(420,iw)':-2",
             "-q:v",
-            "4",
+            "5",
             &thumb_dest.to_string_lossy(),
         ])
         .status();
@@ -288,6 +290,8 @@ pub fn generate_video_thumbnail(src: &Path, thumb_dest: &Path) -> bool {
             let retry = Command::new("ffmpeg")
                 .args([
                     "-y",
+                    "-threads",
+                    "1",
                     "-loglevel",
                     "error",
                     "-i",
@@ -295,9 +299,9 @@ pub fn generate_video_thumbnail(src: &Path, thumb_dest: &Path) -> bool {
                     "-vframes",
                     "1",
                     "-vf",
-                    "scale='min(480,iw)':-2",
+                    "scale='min(420,iw)':-2",
                     "-q:v",
-                    "4",
+                    "5",
                     &thumb_dest.to_string_lossy(),
                 ])
                 .status();
