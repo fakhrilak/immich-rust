@@ -187,6 +187,9 @@ async function loadStats() {
       bar.style.width = `${pct}%`;
       bar.style.background = pct >= 85 ? "#ef4444" : pct >= 65 ? "#f59e0b" : "#22c55e";
     }
+    if (s.cpu_usage_pct !== null && s.cpu_usage_pct !== undefined) {
+      $("cpu-badge").textContent = `${Math.round(s.cpu_usage_pct)}%`;
+    }
     if (s.cpu_temp_c !== null && s.cpu_temp_c !== undefined) {
       $("temp-badge").textContent = `${Number(s.cpu_temp_c).toFixed(1)}°C`;
     }

@@ -23,7 +23,7 @@ use crate::db::{Album, Asset, User};
 use crate::media::{
     classify_media, ensure_asset_thumbnail, ingest_file_fast, probe_video_meta,
 };
-use crate::routes::{read_linux_memory_stats, serve_original, serve_thumb};
+use crate::routes::{read_linux_system_stats, serve_original, serve_thumb};
 use crate::AppState;
 
 pub fn compat_router(state: &AppState) -> Router<AppState> {
@@ -388,16 +388,24 @@ async fn server_storage(State(state): State<AppState>) -> impl IntoResponse {
         0.0
     };
 
-    let (app_rss, mem_total, mem_avail, cpu_temp) = read_linux_memory_stats();
+    let (app_rss, mem_total, mem_avail, cpu_temp, cpu_pct) = read_linux_system_stats();
     let mem_used_mb = mem_total.saturating_sub(mem_avail) / (1024 * 1024);
+    let mem_total_mb = mem_total / (1024 * 1024);
     let app_mb = app_rss / (1024 * 1024);
-    let extra = match cpu_temp {
-        Some(t) => format!(" (RAM {}M/app {}M · {:.0}°C)", mem_used_mb, app_mb, t),
-        None => format!(" (RAM {}M/app {}M)", mem_used_mb, app_mb),
-    };
+
+    let mut lines = vec![
+        format_gib(disk_size_raw),
+        format!("Memory: {}M / {}M (app {}M)", mem_used_mb, mem_total_mb, app_mb),
+    ];
+    if let Some(c) = cpu_pct {
+        lines.push(format!("CPU: {:.0}%", c));
+    }
+    if let Some(t) = cpu_temp {
+        lines.push(format!("Temp: {:.1}°C", t));
+    }
 
     Json(json!({
-        "diskSize": format!("{}{}", format_gib(disk_size_raw), extra),
+        "diskSize": lines.join("\n"),
         "diskUse": format_gib(disk_use_raw),
         "diskAvailable": format_gib(disk_avail_raw),
         "diskSizeRaw": disk_size_raw as i64,

@@ -631,7 +631,7 @@ async fn delete_asset(
     Ok(Json(json!({ "deleted": true })))
 }
 
-pub fn read_linux_memory_stats() -> (u64, u64, u64, Option<f32>) {
+pub fn read_linux_system_stats() -> (u64, u64, u64, Option<f32>, Option<f32>) {
     let mut app_rss_bytes = 0u64;
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -667,7 +667,15 @@ pub fn read_linux_memory_stats() -> (u64, u64, u64, Option<f32>) {
         .and_then(|s| s.trim().parse::<f32>().ok())
         .map(|mc| (mc / 100.0).round() / 10.0);
 
-    (app_rss_bytes, mem_total, mem_avail, cpu_temp_c)
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as f32)
+        .unwrap_or(4.0);
+    let cpu_usage_pct = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f32>().ok())
+        .map(|load1| ((load1 / cores) * 100.0).clamp(0.0, 100.0).round());
+
+    (app_rss_bytes, mem_total, mem_avail, cpu_temp_c, cpu_usage_pct)
 }
 
 async fn get_stats(
@@ -678,8 +686,8 @@ async fn get_stats(
         .db
         .get_stats(&user.id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (app_rss_bytes, sys_mem_total_bytes, sys_mem_available_bytes, cpu_temp_c) =
-        read_linux_memory_stats();
+    let (app_rss_bytes, sys_mem_total_bytes, sys_mem_available_bytes, cpu_temp_c, cpu_usage_pct) =
+        read_linux_system_stats();
     let sys_mem_used_bytes = sys_mem_total_bytes.saturating_sub(sys_mem_available_bytes);
     Ok(Json(json!({
         "total_assets": stats.total_assets,
@@ -690,7 +698,8 @@ async fn get_stats(
         "sys_mem_total_bytes": sys_mem_total_bytes,
         "sys_mem_used_bytes": sys_mem_used_bytes,
         "sys_mem_available_bytes": sys_mem_available_bytes,
-        "cpu_temp_c": cpu_temp_c
+        "cpu_temp_c": cpu_temp_c,
+        "cpu_usage_pct": cpu_usage_pct
     })))
 }
 
