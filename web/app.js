@@ -188,7 +188,7 @@ async function loadStats() {
       bar.style.background = pct >= 85 ? "#ef4444" : pct >= 65 ? "#f59e0b" : "#22c55e";
     }
     if (s.cpu_temp_c !== null && s.cpu_temp_c !== undefined) {
-      $("temp-badge").textContent = `${s.cpu_temp_c}°C`;
+      $("temp-badge").textContent = `${Number(s.cpu_temp_c).toFixed(1)}°C`;
     }
   } catch {}
 }

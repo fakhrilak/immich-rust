@@ -23,7 +23,7 @@ use crate::db::{Album, Asset, User};
 use crate::media::{
     classify_media, ensure_asset_thumbnail, ingest_file_fast, probe_video_meta,
 };
-use crate::routes::{serve_original, serve_thumb};
+use crate::routes::{read_linux_memory_stats, serve_original, serve_thumb};
 use crate::AppState;
 
 pub fn compat_router(state: &AppState) -> Router<AppState> {
@@ -354,15 +354,56 @@ async fn server_features() -> impl IntoResponse {
     }))
 }
 
-async fn server_storage() -> impl IntoResponse {
+fn format_gib(bytes: u64) -> String {
+    let gib = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    format!("{:.1} GiB", gib)
+}
+
+fn read_disk_stats(path: &std::path::Path) -> (u64, u64, u64) {
+    if let Ok(out) = std::process::Command::new("df")
+        .args(["-B1", "--output=size,used,avail", &path.to_string_lossy()])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().nth(1) {
+                let nums: Vec<u64> = line
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect();
+                if nums.len() >= 3 {
+                    return (nums[0], nums[1], nums[2]);
+                }
+            }
+        }
+    }
+    (63350767616, 3221225472, 59055800320)
+}
+
+async fn server_storage(State(state): State<AppState>) -> impl IntoResponse {
+    let (disk_size_raw, disk_use_raw, disk_avail_raw) = read_disk_stats(&state.config.data_dir);
+    let pct = if disk_size_raw > 0 {
+        ((disk_use_raw as f64 / disk_size_raw as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let (app_rss, mem_total, mem_avail, cpu_temp) = read_linux_memory_stats();
+    let mem_used_mb = mem_total.saturating_sub(mem_avail) / (1024 * 1024);
+    let app_mb = app_rss / (1024 * 1024);
+    let extra = match cpu_temp {
+        Some(t) => format!(" (RAM {}M/app {}M · {:.0}°C)", mem_used_mb, app_mb, t),
+        None => format!(" (RAM {}M/app {}M)", mem_used_mb, app_mb),
+    };
+
     Json(json!({
-        "diskSize": "59 GiB",
-        "diskUse": "3 GiB",
-        "diskAvailable": "55 GiB",
-        "diskSizeRaw": 63350767616_i64,
-        "diskUseRaw": 3221225472_i64,
-        "diskAvailableRaw": 59055800320_i64,
-        "diskUsagePercentage": 5.1
+        "diskSize": format!("{}{}", format_gib(disk_size_raw), extra),
+        "diskUse": format_gib(disk_use_raw),
+        "diskAvailable": format_gib(disk_avail_raw),
+        "diskSizeRaw": disk_size_raw as i64,
+        "diskUseRaw": disk_use_raw as i64,
+        "diskAvailableRaw": disk_avail_raw as i64,
+        "diskUsagePercentage": pct
     }))
 }
 

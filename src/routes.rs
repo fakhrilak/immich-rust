@@ -631,7 +631,7 @@ async fn delete_asset(
     Ok(Json(json!({ "deleted": true })))
 }
 
-fn read_linux_memory_stats() -> (u64, u64, u64, Option<f32>) {
+pub fn read_linux_memory_stats() -> (u64, u64, u64, Option<f32>) {
     let mut app_rss_bytes = 0u64;
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
