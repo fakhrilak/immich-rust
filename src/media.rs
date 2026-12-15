@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use exif::{In, Tag};
 use image::imageops::FilterType;
 use image::ImageReader;
@@ -119,11 +119,13 @@ fn read_exif(path: &Path) -> ExifMeta {
 
     if let Some(field) = exif
         .get_field(Tag::DateTimeOriginal, In::PRIMARY)
+        .or_else(|| exif.get_field(Tag::DateTimeDigitized, In::PRIMARY))
         .or_else(|| exif.get_field(Tag::DateTime, In::PRIMARY))
     {
         let raw = field.display_value().to_string();
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S")
-            .or_else(|_| NaiveDateTime::parse_from_str(raw.trim(), "%Y:%m:%d %H:%M:%S"))
+        let cleaned = raw.trim().trim_matches('"').trim();
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(cleaned, "%Y-%m-%d %H:%M:%S")
+            .or_else(|_| NaiveDateTime::parse_from_str(cleaned, "%Y:%m:%d %H:%M:%S"))
         {
             meta.taken_at = Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).to_rfc3339());
         }
@@ -170,6 +172,46 @@ fn parse_gps_coord(exif: &exif::Exif, coord_tag: Tag, ref_tag: Tag) -> Option<f6
             }
             if decimal.is_finite() {
                 return Some(decimal);
+            }
+        }
+    }
+    None
+}
+
+/// Fallback date parser for filenames without EXIF/metadata (e.g. IMG-20240501-WA0001.jpg,
+/// PXL_20240501_123456.mp4, 2024-05-01_12-34-56.png).
+fn date_from_filename(filename: &str) -> Option<String> {
+    let bytes = filename.as_bytes();
+    // Try YYYY-MM-DD or YYYY_MM_DD
+    for i in 0..bytes.len().saturating_sub(9) {
+        let sep = bytes[i + 4];
+        if (sep == b'-' || sep == b'_') && bytes[i + 7] == sep {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + 10]) {
+                let norm = s.replace('_', "-");
+                if let Ok(d) = NaiveDate::parse_from_str(&norm, "%Y-%m-%d") {
+                    if (1990..=2100).contains(&d.format("%Y").to_string().parse::<i32>().unwrap_or(0)) {
+                        let ndt = d.and_hms_opt(0, 0, 0)?;
+                        return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).to_rfc3339());
+                    }
+                }
+            }
+        }
+    }
+    // Try compact YYYYMMDD
+    for i in 0..bytes.len().saturating_sub(7) {
+        if bytes[i..i + 8].iter().all(|b| b.is_ascii_digit()) {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 8 < bytes.len() && bytes[i + 8].is_ascii_digit();
+            if prev_digit || next_digit {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + 8]) {
+                if let Ok(d) = NaiveDate::parse_from_str(s, "%Y%m%d") {
+                    if (1990..=2100).contains(&d.format("%Y").to_string().parse::<i32>().unwrap_or(0)) {
+                        let ndt = d.and_hms_opt(0, 0, 0)?;
+                        return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).to_rfc3339());
+                    }
+                }
             }
         }
     }
@@ -229,7 +271,7 @@ pub fn probe_video_meta(src: &Path) -> VideoMeta {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height:stream_side_data=rotation:format=duration:format_tags=creation_time",
+            "stream=width,height:stream_side_data=rotation:format=duration:format_tags=creation_time,com.apple.quicktime.creationdate:stream_tags=creation_time",
             "-of",
             "default=noprint_wrappers=1",
             &src.to_string_lossy(),
@@ -255,11 +297,23 @@ pub fn probe_video_meta(src: &Path) -> VideoMeta {
             }
         } else if let Some(v) = line.strip_prefix("rotation=") {
             rotation = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("TAG:creation_time=") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-                    meta.taken_at = Some(dt.with_timezone(&Utc).to_rfc3339());
+        } else if let Some(v) = line
+            .strip_prefix("TAG:creation_time=")
+            .or_else(|| line.strip_prefix("TAG:com.apple.quicktime.creationdate="))
+        {
+            if meta.taken_at.is_none() {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed)
+                        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%z"))
+                    {
+                        meta.taken_at = Some(dt.with_timezone(&Utc).to_rfc3339());
+                    } else if let Ok(ndt) =
+                        NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+                    {
+                        meta.taken_at =
+                            Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).to_rfc3339());
+                    }
                 }
             }
         }
@@ -522,6 +576,7 @@ pub fn ingest_file_prehashed(
     let taken_at = exif
         .taken_at
         .or(taken_at_override)
+        .or_else(|| date_from_filename(filename))
         .unwrap_or_else(|| file_mtime_iso(file_path));
 
     let asset = Asset {
@@ -720,6 +775,7 @@ pub fn ingest_and_organize_dated_opts(
         .taken_at
         .or(video_taken_at)
         .or(opts.taken_at_override)
+        .or_else(|| date_from_filename(filename))
         .unwrap_or_else(|| file_mtime_iso(incoming_path));
 
     // Build Immich-style dated destination: uploads/<user_id>/<YYYY>/<YYYY-MM-DD>/<filename>
@@ -1018,7 +1074,7 @@ pub fn process_ftp_inbox(db: &Database, config: &Config, user: &User) -> usize {
             &filename,
             None,
             OrganizeOptions {
-                probe_video: false,
+                probe_video: true,
                 ..Default::default()
             },
         );
@@ -1266,7 +1322,9 @@ fn ingest_file_inner(
         .taken_at
         .or(video_taken_at)
         .or(taken_at_override)
+        .or_else(|| date_from_filename(filename))
         .unwrap_or_else(|| file_mtime_iso(file_path));
+
     let asset = Asset {
         id,
         user_id: user_id.to_string(),

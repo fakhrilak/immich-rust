@@ -370,21 +370,31 @@ async fn propfind_docs(
         .unwrap_or(false);
 
     let mut self_entry: Option<DriveEntry> = None;
+    let mut disk_meta: Option<std::fs::Metadata> = None;
     let mut is_dir = true;
     if !is_root {
         self_entry = state.db.drive_get(&user.id, &clean).ok().flatten();
         if self_entry.is_none() {
-            // Not indexed yet (dropped in from outside): index it now.
-            if fs::metadata(target).await.is_err() {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            let (db, uid, d, t) = (state.db.clone(), user.id.clone(), docs.to_path_buf(), target.to_path_buf());
+            let meta = match fs::metadata(target).await {
+                Ok(m) => m,
+                Err(_) => return StatusCode::NOT_FOUND.into_response(),
+            };
+            let (db, uid, d, t) = (
+                state.db.clone(),
+                user.id.clone(),
+                docs.to_path_buf(),
+                target.to_path_buf(),
+            );
             let _ = tokio::task::spawn_blocking(move || drive::index_path(&db, &uid, &d, &t)).await;
             self_entry = state.db.drive_get(&user.id, &clean).ok().flatten();
+            if self_entry.is_none() {
+                // Fallback ke metadata filesystem untuk dotfile macOS (._*, .DS_Store)
+                is_dir = meta.is_dir();
+                disk_meta = Some(meta);
+            }
         }
-        match &self_entry {
-            Some(e) => is_dir = e.is_dir,
-            None => return StatusCode::NOT_FOUND.into_response(),
+        if let Some(e) = &self_entry {
+            is_dir = e.is_dir;
         }
     }
 
@@ -394,13 +404,29 @@ async fn propfind_docs(
         append_collection(&mut xml, "/dav/", "Documents", &now);
     } else if let Some(e) = &self_entry {
         append_drive_entry(&mut xml, e);
+    } else if let Some(m) = &disk_meta {
+        let href = if is_dir {
+            format!("/dav/{}/", encode_href_path(&clean))
+        } else {
+            format!("/dav/{}", encode_href_path(&clean))
+        };
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        append_prop_response(&mut xml, &href, &name, m);
     }
 
     if is_dir && !depth0 {
         let mut children = state.db.drive_list(&user.id, &clean).unwrap_or_default();
         if children.is_empty() {
-            // Folder never indexed: fill it once from disk, afterwards it is DB-only.
-            let (db, uid, d, t) = (state.db.clone(), user.id.clone(), docs.to_path_buf(), target.to_path_buf());
+            let (db, uid, d, t) = (
+                state.db.clone(),
+                user.id.clone(),
+                docs.to_path_buf(),
+                target.to_path_buf(),
+            );
             let _ = tokio::task::spawn_blocking(move || drive::index_dir(&db, &uid, &d, &t)).await;
             children = state.db.drive_list(&user.id, &clean).unwrap_or_default();
         }
