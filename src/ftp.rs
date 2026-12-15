@@ -165,10 +165,10 @@ async fn handle_client(state: AppState, stream: TcpStream) -> std::io::Result<()
 
                 if let Some((user, hash)) = auth_res {
                     if verify_password(arg, &hash) {
-                        // Strict per-user private FTP inbox with clean photo/ and videos/ folders
+                        // Strict per-user private FTP inbox with clean Photos/ and Videos/ folders
                         let root = sess.state.config.ftp_user_dir(&user.username, &user.id);
-                        let _ = fs::create_dir_all(root.join("photo")).await;
-                        let _ = fs::create_dir_all(root.join("videos")).await;
+                        let _ = fs::create_dir_all(root.join("Photos")).await;
+                        let _ = fs::create_dir_all(root.join("Videos")).await;
                         info!("FTP login: {} (root={})", user.username, root.display());
                         sess.root_dir = root;
                         sess.cwd = PathBuf::new();
@@ -293,8 +293,8 @@ async fn handle_authed_cmd(
                 let candidate = if fs::metadata(&abs).await.map(|m| m.is_file()).unwrap_or(false) {
                     Some(abs)
                 } else if let Some(fname) = abs.file_name() {
-                    let p1 = sess.root_dir.join("photo").join(fname);
-                    let p2 = sess.root_dir.join("videos").join(fname);
+                    let p1 = sess.root_dir.join("Photos").join(fname);
+                    let p2 = sess.root_dir.join("Videos").join(fname);
                     if p1.is_file() { Some(p1) } else if p2.is_file() { Some(p2) } else { None }
                 } else {
                     None
@@ -313,8 +313,8 @@ async fn handle_authed_cmd(
                 let candidate = if fs::metadata(&abs).await.map(|m| m.is_file()).unwrap_or(false) {
                     Some(abs)
                 } else if let Some(fname) = abs.file_name() {
-                    let p1 = sess.root_dir.join("photo").join(fname);
-                    let p2 = sess.root_dir.join("videos").join(fname);
+                    let p1 = sess.root_dir.join("Photos").join(fname);
+                    let p2 = sess.root_dir.join("Videos").join(fname);
                     if p1.is_file() { Some(p1) } else if p2.is_file() { Some(p2) } else { None }
                 } else {
                     None

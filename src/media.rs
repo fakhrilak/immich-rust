@@ -549,7 +549,7 @@ pub fn ingest_and_organize_dated(
         None => compute_hashes(incoming_path)?,
     };
 
-    let sub_folder = if media_type == "video" { "videos" } else { "photo" };
+    let sub_folder = if media_type == "video" { "Videos" } else { "Photos" };
     let sorted_dir = ftp_root.join(sub_folder);
     let _ = fs::create_dir_all(&sorted_dir);
     let sorted_link = sorted_dir.join(filename);
