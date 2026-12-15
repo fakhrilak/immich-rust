@@ -17,6 +17,12 @@ Lightweight, self-hosted photo & video server written in **Rust**, specifically 
   - Albums, Favorites, Search, and Multi-User management
 - **Local Folder Auto-Scan:**
   - Periodically scans a local folder on the Pi without duplicating originals (automatically skips Immich internal folders like `thumbs/`, `encoded-video/`, `profile/`, `backups/`).
+- **FTP / WebDAV / Samba Inbox Watcher:**
+  - Files dropped anywhere in `ftp/<username>/` (except the organized `Photos/` and `Videos/` folders) are picked up automatically and processed exactly like a mobile backup: SHA-256 + SHA-1 dedup, EXIF/ffprobe capture date, dated storage, hardlink into `Photos/` or `Videos/`, SQLite index, and thumbnail generation.
+  - Partial/temporary uploads (`.part`, `.tmp`, `.filepart`, etc.) are ignored until they settle, so a locked-phone FTP sync is safe.
+- **Database-Backed FTP / WebDAV Listings:**
+  - `Photos/` and `Videos/` are listed from SQLite metadata instead of `read_dir()` + `stat()` per file, keeping refreshes fast on microSD and low-RAM devices.
+  - Samba is served by `smbd` directly from the filesystem; it cannot query this SQLite index. Keeping the inbox small and using `Photos/`/`Videos/` with organized hardlinks keeps Samba listings predictable.
 - **Single Static Binary + SQLite (WAL):**
   - Embedded Web UI, bundled SQLite, Argon2id (Pi-tuned 16 MiB) authentication, `ffmpeg`/`ffprobe` video thumbnails & metadata.
 
@@ -28,6 +34,7 @@ Lightweight, self-hosted photo & video server written in **Rust**, specifically 
 | `IMMICH_RS_DATA_DIR` | `/var/lib/immich-rs` | SQLite DB, uploads, profiles, and thumbnails |
 | `IMMICH_RS_LIBRARY_DIR` | `/var/lib/immich-rs/library` | Local folder auto-scanned for media |
 | `IMMICH_RS_SCAN_INTERVAL` | `300` | Auto-scan interval in seconds (`0` to disable) |
+| `IMMICH_RS_FTP_SCAN_INTERVAL` | `30` | How often `ftp/<user>/` is checked for new files (`0` to disable) |
 | `IMMICH_RS_MAX_UPLOAD_MB` | `512` | Max upload size per request in MB |
 | `IMMICH_RS_COMPAT_VERSION` | `3.4.2` | Reported Immich API compatibility version |
 

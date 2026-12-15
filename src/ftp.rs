@@ -9,12 +9,37 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 
 use crate::auth::verify_password;
-use crate::db::User;
+use crate::db::{FolderEntry, User};
+use crate::drive;
 use crate::media::{
     bytes_to_base64, classify_media, ensure_asset_thumbnail, ingest_and_organize_dated,
     PrehashedIngest,
 };
 use crate::AppState;
+
+/// Format one directory entry for LIST / NLST / MLSD.
+fn listing_line(cmd: &str, name: &str, size: u64, is_dir: bool, mtime: DateTime<Utc>) -> String {
+    match cmd {
+        "NLST" => format!("{}\r\n", name),
+        "MLSD" => format!(
+            "type={};size={};modify={}; {}\r\n",
+            if is_dir { "dir" } else { "file" },
+            size,
+            mtime.format("%Y%m%d%H%M%S"),
+            name
+        ),
+        _ => {
+            let perms = if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" };
+            format!(
+                "{} 1 root root {:>12} {} {}\r\n",
+                perms,
+                size,
+                mtime.format("%b %e %H:%M"),
+                name
+            )
+        }
+    }
+}
 
 pub async fn run_ftp_server(state: AppState) {
     let port = state.config.ftp_port;
@@ -84,6 +109,52 @@ impl Session {
             "/".to_string()
         } else {
             format!("/{}", s.trim_matches('/'))
+        }
+    }
+
+    /// If `abs` is exactly ftp/<user>/Photos or ftp/<user>/Videos, return the DB media type.
+    fn db_folder_media_type(&self, abs: &Path) -> Option<&'static str> {
+        let rel = abs.strip_prefix(&self.root_dir).ok()?;
+        let mut comps = rel.components();
+        let folder = comps.next()?.as_os_str().to_str()?;
+        if comps.next().is_some() {
+            return None;
+        }
+        match folder {
+            "Photos" => Some("image"),
+            "Videos" => Some("video"),
+            _ => None,
+        }
+    }
+
+    /// Resolve a file under Photos/Videos through SQLite instead of stat()-ing the SD card.
+    fn db_file_entry(&self, abs: &Path) -> Option<FolderEntry> {
+        let user = self.user.as_ref()?;
+        let rel = abs.strip_prefix(&self.root_dir).ok()?;
+        let mut comps = rel.components();
+        let folder = comps.next()?.as_os_str().to_str()?;
+        // folder/<filename> only: anything deeper is not a DB-indexed entry.
+        comps.next()?;
+        if comps.next().is_some() || !matches!(folder, "Photos" | "Videos") {
+            return None;
+        }
+        let path = abs.to_string_lossy();
+        self.state.db.find_folder_entry(&user.id, &path).ok().flatten()
+    }
+
+    /// Keep the Documents index in step with a change made over FTP.
+    fn docs_sync(&self, abs: &Path, removed: bool) {
+        let Some(u) = &self.user else { return };
+        let docs = self.root_dir.join("Documents");
+        if abs == docs || !abs.starts_with(&docs) {
+            return;
+        }
+        if removed {
+            if let Some(rel) = drive::rel_of(&docs, abs) {
+                let _ = self.state.db.drive_remove(&u.id, &rel);
+            }
+        } else {
+            drive::index_subtree(&self.state.db, &u.id, &docs, abs);
         }
     }
 
@@ -240,6 +311,7 @@ async fn handle_authed_cmd(
             if let Some((_, abs)) = sess.resolve_path(arg) {
                 match fs::create_dir_all(&abs).await {
                     Ok(_) => {
+                        sess.docs_sync(&abs, false);
                         send_reply(out, &format!("257 \"{}\" created", arg)).await?;
                         return Ok(());
                     }
@@ -254,6 +326,7 @@ async fn handle_authed_cmd(
         "RMD" | "XRMD" => {
             if let Some((rel, abs)) = sess.resolve_path(arg) {
                 if !rel.as_os_str().is_empty() && fs::remove_dir_all(&abs).await.is_ok() {
+                    sess.docs_sync(&abs, true);
                     send_reply(out, "250 Directory removed").await?;
                     return Ok(());
                 }
@@ -262,7 +335,12 @@ async fn handle_authed_cmd(
         }
         "DELE" => {
             if let Some((_, abs)) = sess.resolve_path(arg) {
+                if let Some(e) = sess.db_file_entry(&abs) {
+                    // Stop showing the entry in DB-backed listings once its hardlink is gone.
+                    let _ = sess.state.db.update_asset_sorted_path(&e.id, None);
+                }
                 if fs::remove_file(&abs).await.is_ok() {
+                    sess.docs_sync(&abs, true);
                     send_reply(out, "250 File deleted").await?;
                     return Ok(());
                 }
@@ -280,8 +358,24 @@ async fn handle_authed_cmd(
             send_reply(out, "550 Source not found").await?;
         }
         "RNTO" => {
-            if let (Some(src), Some((_, dst))) = (sess.rename_from.take(), sess.resolve_path(arg)) {
+            let src_opt = sess.rename_from.take();
+            let dst_opt = sess.resolve_path(arg);
+            if let (Some(src), Some((_, dst))) = (src_opt, dst_opt) {
+                let src_entry = sess.db_file_entry(&src);
                 if fs::rename(&src, &dst).await.is_ok() {
+                    sess.docs_sync(&src, true);
+                    sess.docs_sync(&dst, false);
+                    if let Some(e) = src_entry {
+                        // Keep DB-backed listings in sync when a file is renamed inside Photos/Videos.
+                        let new_path = dst
+                            .parent()
+                            .and_then(|p| sess.db_folder_media_type(p).map(|_| p))
+                            .map(|_| dst.to_string_lossy().to_string());
+                        let _ = sess
+                            .state
+                            .db
+                            .update_asset_sorted_path(&e.id, new_path.as_deref());
+                    }
                     send_reply(out, "250 Renamed").await?;
                     return Ok(());
                 }
@@ -290,6 +384,10 @@ async fn handle_authed_cmd(
         }
         "SIZE" => {
             if let Some((_, abs)) = sess.resolve_path(arg) {
+                if let Some(e) = sess.db_file_entry(&abs) {
+                    send_reply(out, &format!("213 {}", e.file_size)).await?;
+                    return Ok(());
+                }
                 let candidate = if fs::metadata(&abs).await.map(|m| m.is_file()).unwrap_or(false) {
                     Some(abs)
                 } else if let Some(fname) = abs.file_name() {
@@ -310,6 +408,13 @@ async fn handle_authed_cmd(
         }
         "MDTM" => {
             if let Some((_, abs)) = sess.resolve_path(arg) {
+                if let Some(e) = sess.db_file_entry(&abs) {
+                    let dt = DateTime::parse_from_rfc3339(&e.taken_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    send_reply(out, &format!("213 {}", dt.format("%Y%m%d%H%M%S"))).await?;
+                    return Ok(());
+                }
                 let candidate = if fs::metadata(&abs).await.map(|m| m.is_file()).unwrap_or(false) {
                     Some(abs)
                 } else if let Some(fname) = abs.file_name() {
@@ -390,7 +495,69 @@ async fn handle_authed_cmd(
             };
 
             let mut listing = String::new();
-            if let Ok(mut rd) = fs::read_dir(&target).await {
+            // Photos/Videos are indexed in SQLite: answer the listing from the DB so a
+            // Raspberry Pi microSD is not stat()-ed for every file on every refresh.
+            let db_entries = sess
+                .db_folder_media_type(&target)
+                .and_then(|media_type| {
+                    sess.user.as_ref().and_then(|u| {
+                        sess.state
+                            .db
+                            .list_folder_entries(&u.id, media_type)
+                            .ok()
+                    })
+                })
+                .filter(|entries| !entries.is_empty());
+
+            if let Some(entries) = db_entries {
+                let mut indexed: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for e in entries {
+                    let name = Path::new(&e.sorted_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&e.filename)
+                        .to_string();
+                    let mtime = DateTime::parse_from_rfc3339(&e.taken_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    listing.push_str(&listing_line(
+                        cmd,
+                        &name,
+                        e.file_size as u64,
+                        false,
+                        mtime,
+                    ));
+                    indexed.insert(name);
+                }
+
+                let _ = indexed;
+            } else if let Some((uid, rel)) = sess.user.as_ref().and_then(|u| {
+                let docs = sess.root_dir.join("Documents");
+                if target.starts_with(&docs) {
+                    drive::rel_of(&docs, &target).map(|r| (u.id.clone(), r))
+                } else {
+                    None
+                }
+            }) {
+                // Documents: served from the SQLite index, no readdir/stat on the SD card.
+                let docs = sess.root_dir.join("Documents");
+                let db = sess.state.db.clone();
+                let mut kids = db.drive_list(&uid, &rel).unwrap_or_default();
+                if kids.is_empty() {
+                    let (db2, uid2, d2, t2) = (db.clone(), uid.clone(), docs.clone(), target.clone());
+                    let _ = tokio::task::spawn_blocking(move || drive::index_dir(&db2, &uid2, &d2, &t2)).await;
+                    kids = db.drive_list(&uid, &rel).unwrap_or_default();
+                }
+                for k in kids {
+                    if k.name.starts_with('.') {
+                        continue;
+                    }
+                    let mtime = DateTime::parse_from_rfc3339(&k.modified_at)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    listing.push_str(&listing_line(cmd, &k.name, k.file_size as u64, k.is_dir, mtime));
+                }
+            } else if let Ok(mut rd) = fs::read_dir(&target).await {
                 while let Ok(Some(entry)) = rd.next_entry().await {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if name.starts_with('.') {
@@ -402,28 +569,13 @@ async fn handle_authed_cmd(
                             .ok()
                             .map(DateTime::<Utc>::from)
                             .unwrap_or_else(Utc::now);
-                        if cmd == "NLST" {
-                            listing.push_str(&format!("{}\r\n", name));
-                        } else if cmd == "MLSD" {
-                            let ftype = if meta.is_dir() { "dir" } else { "file" };
-                            listing.push_str(&format!(
-                                "type={};size={};modify={}; {}\r\n",
-                                ftype,
-                                meta.len(),
-                                mtime.format("%Y%m%d%H%M%S"),
-                                name
-                            ));
-                        } else {
-                            let perms = if meta.is_dir() { "drwxr-xr-x" } else { "-rw-r--r--" };
-                            let dt_str = mtime.format("%b %e %H:%M");
-                            listing.push_str(&format!(
-                                "{} 1 root root {:>12} {} {}\r\n",
-                                perms,
-                                meta.len(),
-                                dt_str,
-                                name
-                            ));
-                        }
+                        listing.push_str(&listing_line(
+                            cmd,
+                            &name,
+                            meta.len(),
+                            meta.is_dir(),
+                            mtime,
+                        ));
                     }
                 }
             }
@@ -437,7 +589,15 @@ async fn handle_authed_cmd(
                 send_reply(out, "550 Invalid path").await?;
                 return Ok(());
             };
-            let Ok(mut file) = File::open(&abs).await else {
+            // Resolve mapped Photos/Videos entries through SQLite (fast) before touching disk.
+            let mut file_res = None;
+            if let Some(e) = sess.db_file_entry(&abs) {
+                file_res = File::open(&e.original_path).await.ok();
+            }
+            if file_res.is_none() {
+                file_res = File::open(&abs).await.ok();
+            }
+            let Some(mut file) = file_res else {
                 send_reply(out, "550 File not found").await?;
                 return Ok(());
             };
@@ -476,8 +636,18 @@ async fn handle_authed_cmd(
                 let _ = fs::create_dir_all(parent).await;
             }
 
+            // Upload into a hidden "<name>.ftppart" file and only rename it to the real name
+            // after a clean finish. Interrupted transfers therefore never look like finished
+            // files to the inbox watcher or to directory listings; REST/APPE resume the part.
+            let part = abs.with_file_name(format!(
+                ".{}.ftppart",
+                abs.file_name().and_then(|n| n.to_str()).unwrap_or("upload")
+            ));
+            if is_append && !part.exists() && abs.exists() {
+                let _ = fs::rename(&abs, &part).await;
+            }
             let file_res = if is_append {
-                let mut f = OpenOptions::new().create(true).write(true).open(&abs).await;
+                let mut f = OpenOptions::new().create(true).write(true).open(&part).await;
                 if let Ok(ref mut file) = f {
                     if cmd == "APPE" {
                         let _ = file.seek(std::io::SeekFrom::End(0)).await;
@@ -487,7 +657,7 @@ async fn handle_authed_cmd(
                 }
                 f
             } else {
-                File::create(&abs).await
+                File::create(&part).await
             };
             let Ok(file) = file_res else {
                 send_reply(out, "550 Cannot open file for writing").await?;
@@ -538,6 +708,12 @@ async fn handle_authed_cmd(
             let _ = writer.flush().await;
             drop(writer);
 
+            if let Err(e) = fs::rename(&part, &abs).await {
+                warn!("FTP could not finalize {}: {}", abs.display(), e);
+                send_reply(out, "451 Could not finalize file").await?;
+                return Ok(());
+            }
+            sess.docs_sync(&abs, false);
             send_reply(out, "226 Transfer complete").await?;
 
             // Background Immich-style processing: organize by date (uploads/<user_id>/YYYY/YYYY-MM-DD/),

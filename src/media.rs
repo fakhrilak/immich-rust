@@ -6,16 +6,18 @@ use image::ImageReader;
 use serde::Serialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use tracing::{info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::db::{Asset, Database};
+use crate::db::{Asset, Database, User};
 
 #[derive(Debug, Default, Serialize, Clone)]
 pub struct ScanReport {
@@ -476,6 +478,8 @@ pub enum PrehashedIngest {
     Duplicate(String),
 }
 
+/// Fast path used by the official Immich mobile app: file is already streamed to disk and hashed,
+/// so we only index it and let background workers generate thumbnails/metadata.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_file_prehashed(
     db: &Database,
@@ -543,18 +547,72 @@ pub fn ingest_file_prehashed(
         device_asset_id,
         device_id,
         created_at: Utc::now().to_rfc3339(),
+        sorted_path: None,
     };
 
     db.insert_asset(&asset)?;
     Ok(PrehashedIngest::Created(asset))
 }
 
-/// Immich-style background processor for FTP / WebDAV uploads:
-/// 1. Deduplicates against user's existing assets (replaces duplicate with 0-byte hardlink).
+/// Metadata used while organizing incoming media (FTP/WebDAV uploads and inbox watcher).
+#[derive(Default, Clone)]
+pub struct OrganizeOptions {
+    pub device_asset_id: Option<String>,
+    pub device_id: Option<String>,
+    pub taken_at_override: Option<String>,
+    pub is_favorite: bool,
+    /// Run ffprobe synchronously. Disable for mobile uploads so a 500 MB video returns instantly;
+    /// the background worker fills in width/height/duration afterwards.
+    pub probe_video: bool,
+}
+
+fn same_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
+}
+
+/// Pick a hardlink name inside the clean Photos/Videos folder without silently losing a file
+/// when two different assets share the same original filename.
+fn unique_link_path(sorted_dir: &Path, desired_name: &str, source: &Path) -> PathBuf {
+    let candidate = sorted_dir.join(desired_name);
+    if !candidate.exists() || same_inode(&candidate, source) {
+        return candidate;
+    }
+    let stem = Path::new(desired_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media");
+    let ext = Path::new(desired_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    for _ in 0..32 {
+        let short = &Uuid::new_v4().to_string()[..8];
+        let name = if ext.is_empty() {
+            format!("{}-{}", stem, short)
+        } else {
+            format!("{}-{}.{}", stem, short, ext)
+        };
+        let p = sorted_dir.join(name);
+        if !p.exists() {
+            return p;
+        }
+    }
+    sorted_dir.join(format!("{}-{}", desired_name, Uuid::new_v4().simple()))
+}
+
+/// Immich-style processor for FTP / WebDAV / Samba inbox uploads:
+/// 1. Deduplicates against user's existing assets.
 /// 2. Extracts EXIF / ffprobe capture date (YYYY/YYYY-MM-DD).
 /// 3. Moves file into private per-user dated storage: uploads/<user_id>/<YYYY>/<YYYY-MM-DD>/<filename>
-///    and places a 0-byte hardlink neatly into ftp/<username>/photo/ or ftp/<username>/videos/
-///    so the FTP root stays clean while clients still see synced files.
+///    and places a hardlink neatly into ftp/<username>/Photos/ or ftp/<username>/Videos/
+///    so the FTP/WebDAV/Samba root stays clean while clients still see synced files.
 /// 4. Indexes into SQLite under `user_id` and returns the created Asset for thumbnail generation.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_and_organize_dated(
@@ -565,6 +623,32 @@ pub fn ingest_and_organize_dated(
     incoming_path: &Path,
     filename: &str,
     prehashed: Option<(String, String)>,
+) -> Result<PrehashedIngest> {
+    ingest_and_organize_dated_opts(
+        db,
+        config,
+        user_id,
+        ftp_root,
+        incoming_path,
+        filename,
+        prehashed,
+        OrganizeOptions {
+            probe_video: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_and_organize_dated_opts(
+    db: &Database,
+    config: &Config,
+    user_id: &str,
+    ftp_root: &Path,
+    incoming_path: &Path,
+    filename: &str,
+    prehashed: Option<(String, String)>,
+    opts: OrganizeOptions,
 ) -> Result<PrehashedIngest> {
     let (media_type, mime_type) =
         classify_media(incoming_path).ok_or_else(|| anyhow!("Unsupported media: {}", filename))?;
@@ -582,21 +666,29 @@ pub fn ingest_and_organize_dated(
     let sub_folder = if media_type == "video" { "Videos" } else { "Photos" };
     let sorted_dir = ftp_root.join(sub_folder);
     let _ = fs::create_dir_all(&sorted_dir);
-    let sorted_link = sorted_dir.join(filename);
 
-    // Check per-user duplicate first; if duplicate, place 0-byte hardlink in photo/ or videos/
-    // and remove any stray copy at the FTP root.
+    // Check per-user duplicate first; if duplicate, place a hardlink in Photos/ or Videos/
+    // and remove any stray copy from the user's private root.
     let existing_id = db
         .asset_exists_by_sha256(user_id, &sha256)?
         .or(db.find_asset_id_by_sha1(user_id, &sha1_b64)?);
     if let Some(eid) = existing_id {
         if let Ok(Some(existing)) = db.get_asset(&eid, user_id) {
             let existing_path = Path::new(&existing.original_path);
-            if existing_path != incoming_path && existing_path.exists() {
+            if existing_path != incoming_path {
                 let _ = fs::remove_file(incoming_path);
-                if sorted_link != existing_path {
-                    let _ = fs::remove_file(&sorted_link);
-                    let _ = fs::hard_link(existing_path, &sorted_link);
+            }
+            if existing_path.exists() {
+                let link_path = match existing.sorted_path.as_deref() {
+                    Some(sp) if Path::new(sp).exists() => PathBuf::from(sp),
+                    _ => unique_link_path(&sorted_dir, filename, existing_path),
+                };
+                let linked = fs::hard_link(existing_path, &link_path).is_ok() || link_path.exists();
+                if linked {
+                    let _ = db.update_asset_sorted_path(
+                        &eid,
+                        Some(&link_path.to_string_lossy()),
+                    );
                 }
             }
         }
@@ -617,7 +709,7 @@ pub fn ingest_and_organize_dated(
         }
     };
 
-    let (width, height, video_taken_at) = if media_type == "video" {
+    let (width, height, video_taken_at) = if media_type == "video" && opts.probe_video {
         let vm = probe_video_meta(incoming_path);
         (vm.width, vm.height, vm.taken_at)
     } else {
@@ -627,6 +719,7 @@ pub fn ingest_and_organize_dated(
     let taken_at = exif
         .taken_at
         .or(video_taken_at)
+        .or(opts.taken_at_override)
         .unwrap_or_else(|| file_mtime_iso(incoming_path));
 
     // Build Immich-style dated destination: uploads/<user_id>/<YYYY>/<YYYY-MM-DD>/<filename>
@@ -664,12 +757,15 @@ pub fn ingest_and_organize_dated(
         dest_path = dest_dir.join(format!("{}-{}.{}", stem, short_id, ext));
     }
 
-    // Move into dated storage, then place 0-byte hardlink neatly in ftp/<user>/(photo|videos)/
+    // Move into dated storage, then place a hardlink neatly in ftp/<user>/(Photos|Videos)/
     fs::rename(incoming_path, &dest_path)?;
-    if sorted_link.exists() {
-        let _ = fs::remove_file(&sorted_link);
-    }
-    let _ = fs::hard_link(&dest_path, &sorted_link);
+    let link_path = unique_link_path(&sorted_dir, filename, &dest_path);
+    let linked = fs::hard_link(&dest_path, &link_path).is_ok() || link_path.exists();
+    let sorted_path = if linked {
+        Some(link_path.to_string_lossy().to_string())
+    } else {
+        None
+    };
 
     let asset = Asset {
         id: Uuid::new_v4().to_string(),
@@ -689,15 +785,364 @@ pub fn ingest_and_organize_dated(
         camera_model: exif.camera_model,
         latitude: exif.latitude,
         longitude: exif.longitude,
-        is_favorite: false,
+        is_favorite: opts.is_favorite,
         source: "upload".to_string(),
-        device_asset_id: None,
-        device_id: None,
+        device_asset_id: opts.device_asset_id,
+        device_id: opts.device_id,
         created_at: Utc::now().to_rfc3339(),
+        sorted_path,
     };
 
     db.insert_asset(&asset)?;
     Ok(PrehashedIngest::Created(asset))
+}
+
+type BadSig = (u64, Option<std::time::SystemTime>);
+
+fn bad_files() -> &'static Mutex<HashMap<PathBuf, BadSig>> {
+    static BAD: OnceLock<Mutex<HashMap<PathBuf, BadSig>>> = OnceLock::new();
+    BAD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cheap structural completeness check (no decoding). Unknown formats are assumed complete.
+pub fn media_looks_complete(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    match ext.as_str() {
+        "mp4" | "mov" | "m4v" | "3gp" | "3g2" => {
+            // Walk top-level boxes: they must tile the file exactly and include moov + mdat.
+            let (mut pos, mut moov, mut mdat) = (0u64, false, false);
+            while pos < len {
+                let mut h = [0u8; 8];
+                if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut h).is_err() {
+                    return false;
+                }
+                let mut size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+                match &h[4..8] {
+                    b"moov" => moov = true,
+                    b"mdat" => mdat = true,
+                    _ => {}
+                }
+                if size == 1 {
+                    let mut e = [0u8; 8];
+                    if f.read_exact(&mut e).is_err() {
+                        return false;
+                    }
+                    size = u64::from_be_bytes(e);
+                } else if size == 0 {
+                    size = len - pos;
+                }
+                if size < 8 {
+                    return false;
+                }
+                pos += size;
+            }
+            pos == len && moov && mdat
+        }
+        "jpg" | "jpeg" => {
+            let tail = len.min(64);
+            let mut buf = vec![0u8; tail as usize];
+            if f.seek(SeekFrom::Start(len - tail)).is_err() || f.read_exact(&mut buf).is_err() {
+                return false;
+            }
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            buf.ends_with(&[0xFF, 0xD9])
+        }
+        "png" => {
+            let tail = len.min(12);
+            let mut buf = vec![0u8; tail as usize];
+            if f.seek(SeekFrom::Start(len - tail)).is_err() || f.read_exact(&mut buf).is_err() {
+                return false;
+            }
+            buf.windows(4).any(|w| w == b"IEND")
+        }
+        _ => true,
+    }
+}
+
+fn is_partial_upload(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("~$")
+        || lower.ends_with(".part")
+        || lower.ends_with(".partial")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".download")
+        || lower.ends_with(".crdownload")
+        || lower.ends_with(".filepart")
+        || lower.ends_with(".aria2")
+        || lower.ends_with(".!qb")
+}
+
+/// Thumbnail + video metadata work shared by the FTP inbox watcher and upload paths.
+pub fn finalize_ingested_asset(db: &Database, config: &Config, asset: &Asset) {
+    if asset.media_type == "video" {
+        let vm = probe_video_meta(Path::new(&asset.original_path));
+        let _ = db.update_asset_dimensions_and_date(
+            &asset.id,
+            vm.width,
+            vm.height,
+            vm.taken_at.as_deref(),
+        );
+    }
+    let _ = ensure_asset_thumbnail(db, config, asset);
+}
+
+/// Continuously watch the user's FTP/WebDAV/Samba inbox (`ftp/<user>/`, excluding the clean
+/// Photos/Videos folders) and run the exact same pipeline as an Immich mobile backup:
+/// hash -> dedup -> EXIF/date -> dated storage -> Photos/Videos hardlink -> SQLite index -> thumb.
+///
+/// Files that are still being written are skipped until their mtime is at least a few seconds old,
+/// and the batch is capped so one huge sync cannot starve the rest of the server.
+pub fn process_ftp_inbox(db: &Database, config: &Config, user: &User) -> usize {
+    const MAX_PER_CYCLE: usize = 50;
+    const SETTLE_SECS: u64 = 6;
+
+    fn pending_sizes() -> &'static Mutex<HashMap<PathBuf, u64>> {
+        static PENDING: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+        PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    let root = config.ftp_user_dir(&user.username, &user.id);
+    if !root.exists() {
+        return 0;
+    }
+
+    {
+        // Drop bookkeeping for aborted copies so the map cannot grow forever.
+        let mut pending = pending_sizes().lock().unwrap();
+        if pending.len() > 200 {
+            pending.retain(|p, _| p.exists());
+        }
+    }
+
+    let now = std::time::SystemTime::now();
+    let mut processed = 0usize;
+
+    for entry in WalkDir::new(&root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            if e.file_type().is_dir() {
+                // Never re-ingest files that are already organized.
+                !matches!(
+                    name.as_ref(),
+                    "Photos" | "Videos" | "Documents" | "Thumbnails" | "@Recycle" | "#recycle"
+                )
+            } else {
+                !name.starts_with('.') && !is_partial_upload(&name)
+            }
+        })
+        .filter_map(|e| e.ok())
+    {
+        if processed >= MAX_PER_CYCLE {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if classify_media(path).is_none() {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() == 0 {
+            continue;
+        }
+        let settled = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|d| d.as_secs() >= SETTLE_SECS)
+            .unwrap_or(true);
+        if !settled {
+            continue;
+        }
+
+        // A file whose size changed since the previous cycle is still being copied; wait
+        // until one full scan sees the same size before hashing/moving it.
+        let key = path.to_path_buf();
+        {
+            let mut pending = pending_sizes().lock().unwrap();
+            match pending.get(&key) {
+                Some(prev) if *prev == meta.len() => {}
+                _ => {
+                    pending.insert(key.clone(), meta.len());
+                    continue;
+                }
+            }
+        }
+
+        // Integrity gate: a truncated file (upload dropped mid-way) must not be moved into the
+        // library. Leave it in the inbox untouched so the client can resume it; it is retried
+        // as soon as its size/mtime changes and re-settles.
+        if !media_looks_complete(path) {
+            let sig = (meta.len(), meta.modified().ok());
+            let mut bad = bad_files().lock().unwrap();
+            if bad.get(&key) != Some(&sig) {
+                warn!(
+                    "FTP inbox: {} looks incomplete/corrupt ({} bytes); left in place until resumed",
+                    path.display(),
+                    meta.len()
+                );
+                bad.insert(key.clone(), sig);
+            }
+            pending_sizes().lock().unwrap().remove(&key);
+            continue;
+        }
+        bad_files().lock().unwrap().remove(&key);
+
+        let filename = entry.file_name().to_string_lossy().to_string();
+        let outcome = ingest_and_organize_dated_opts(
+            db,
+            config,
+            &user.id,
+            &root,
+            path,
+            &filename,
+            None,
+            OrganizeOptions {
+                probe_video: false,
+                ..Default::default()
+            },
+        );
+        pending_sizes().lock().unwrap().remove(&key);
+        match outcome {
+            Ok(PrehashedIngest::Created(asset)) => {
+                info!(
+                    "FTP inbox organized: {} -> {} (Photos/Videos)",
+                    asset.filename, asset.original_path
+                );
+                finalize_ingested_asset(db, config, &asset);
+                processed += 1;
+            }
+            Ok(PrehashedIngest::Duplicate(existing_id)) => {
+                info!(
+                    "FTP inbox duplicate deduplicated via hardlink: {} (existing={})",
+                    filename, existing_id
+                );
+                processed += 1;
+            }
+            Err(e) => warn!("FTP inbox ingest failed for {}: {}", path.display(), e),
+        }
+    }
+
+    processed
+}
+
+/// One-time (startup) pass that attaches existing Photos/Videos hardlinks to their SQLite rows,
+/// so FTP/WebDAV listings can be answered from the DB for libraries created before this feature.
+pub fn backfill_sorted_paths(db: &Database, config: &Config, user: &User) -> usize {
+    let root = config.ftp_user_dir(&user.username, &user.id);
+    let mut updated = 0usize;
+    info!("Checking Photos/Videos index for {} at {}", user.username, root.display());
+
+    for (folder, media_type) in [("Photos", "image"), ("Videos", "video")] {
+        let dir = root.join(folder);
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let rows = match db.list_assets_for_linking(&user.id, media_type) {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!("Photos/Videos index backfill query failed: {}", e);
+                Vec::new()
+            }
+        };
+
+        // Match hardlinks to their DB rows by inode (dev+ino), so two different photos that
+        // happen to share a filename are never mixed up. One stat per row, then one per file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            // Some bind-mount layer (Docker Desktop, network shares) reports synthetic inodes
+            // and hides hardlink identity; filename+size is a safe fallback there.
+            let mut by_inode: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+            let mut by_name_size: HashMap<(String, u64), Vec<usize>> = HashMap::new();
+            let mut row_state: Vec<(String, Option<String>)> = Vec::with_capacity(rows.len());
+            for (id, filename, original_path, sorted_path) in rows {
+                if let Ok(m) = fs::metadata(&original_path) {
+                    let idx = row_state.len();
+                    by_inode
+                        .entry((m.dev(), m.ino()))
+                        .or_default()
+                        .push(idx);
+                    by_name_size
+                        .entry((filename, m.len()))
+                        .or_default()
+                        .push(idx);
+                    row_state.push((id, sorted_path));
+                }
+            }
+
+            for entry in read_dir.filter_map(|e| e.ok()) {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let candidates = by_inode
+                    .get(&(meta.dev(), meta.ino()))
+                    .or_else(|| by_name_size.get(&(name, meta.len())));
+                let Some(candidates) = candidates else {
+                    continue;
+                };
+                let full = entry.path().to_string_lossy().to_string();
+                let pick = candidates.iter().copied().find(|i| {
+                    let sp = &row_state[*i].1;
+                    sp.is_none()
+                        || sp
+                            .as_deref()
+                            .map(|p| !Path::new(p).exists())
+                            .unwrap_or(false)
+                });
+                let Some(idx) = pick else {
+                    continue;
+                };
+                let (id, sp) = &mut row_state[idx];
+                if sp.as_deref() != Some(full.as_str())
+                    && db.update_asset_sorted_path(id, Some(&full)).is_ok()
+                {
+                    *sp = Some(full.clone());
+                    updated += 1;
+                }
+            }
+        }
+    }
+
+    // Forget hardlinks removed outside the app (Samba delete, manual rm) so listings do not
+    // keep showing files that are gone.
+    match db.list_linked_paths(&user.id) {
+        Ok(linked) => {
+            for (id, path) in linked {
+                if !Path::new(&path).exists() && db.update_asset_sorted_path(&id, None).is_ok() {
+                    updated += 1;
+                }
+            }
+        }
+        Err(e) => warn!("Photos/Videos stale-link check failed: {}", e),
+    }
+
+    updated
 }
 
 /// Remove orphaned/aborted partial upload files older than 10 minutes that are not in SQLite.
@@ -845,6 +1290,7 @@ fn ingest_file_inner(
         device_asset_id,
         device_id,
         created_at: Utc::now().to_rfc3339(),
+        sorted_path: None,
     };
 
     db.insert_asset(&asset)?;

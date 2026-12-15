@@ -9,6 +9,7 @@ pub struct Config {
     pub scan_interval_secs: u64,
     pub max_upload_mb: usize,
     pub ftp_port: u16,
+    pub ftp_scan_interval_secs: u64,
 }
 
 impl Config {
@@ -38,6 +39,12 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(21);
+        // How often ftp/<user>/ is scanned for new files dropped in by FTP managers / Samba.
+        // 0 disables the watcher. Default 30s keeps the Pi idle-friendly.
+        let ftp_scan_interval_secs = std::env::var("IMMICH_RS_FTP_SCAN_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
 
         Self {
             host,
@@ -47,6 +54,7 @@ impl Config {
             scan_interval_secs,
             max_upload_mb,
             ftp_port,
+            ftp_scan_interval_secs,
         }
     }
 

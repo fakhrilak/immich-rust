@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod db;
+mod drive;
 mod ftp;
 mod immich_compat;
 mod media;
@@ -63,6 +64,17 @@ async fn async_main() -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let _ = tokio::task::spawn_blocking(move || {
                 media::cleanup_orphan_uploads(&bf_db, &bf_cfg);
+                // Attach existing Photos/Videos hardlinks to DB rows once, so FTP/WebDAV
+                // listings can be served straight from SQLite.
+                if let Ok(users) = bf_db.list_users() {
+                    let mut linked = 0usize;
+                    for u in &users {
+                        linked += media::backfill_sorted_paths(&bf_db, &bf_cfg, u);
+                    }
+                    if linked > 0 {
+                        info!("Updated {} Photos/Videos DB index links", linked);
+                    }
+                }
                 media::backfill_missing_thumbnails(&bf_db, &bf_cfg);
             })
             .await;
@@ -95,6 +107,65 @@ async fn async_main() -> anyhow::Result<()> {
         let ftp_state = state.clone();
         tokio::spawn(async move {
             ftp::run_ftp_server(ftp_state).await;
+        });
+    }
+
+    // Continuously process files dropped into ftp/<user>/ by FTP managers or Samba,
+    // using the same pipeline as an Immich mobile backup.
+    if config.ftp_scan_interval_secs > 0 {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(
+                bg_state.config.ftp_scan_interval_secs.max(5),
+            ));
+            loop {
+                ticker.tick().await;
+                let db = bg_state.db.clone();
+                let cfg = bg_state.config.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(users) = db.list_users() {
+                        for u in users {
+                            let n = media::process_ftp_inbox(&db, &cfg, &u);
+                            if n > 0 {
+                                info!(
+                                    "FTP inbox watcher processed {} file(s) for {}",
+                                    n, u.username
+                                );
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+        });
+    }
+
+    // Keep the Documents (WebDAV home) index in sync with the disk for files that were
+    // changed outside WebDAV (FTP, Samba, shell). WebDAV itself updates the index inline.
+    {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let mut ticker = interval(Duration::from_secs(300));
+            loop {
+                ticker.tick().await;
+                let db = bg_state.db.clone();
+                let cfg = bg_state.config.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(users) = db.list_users() {
+                        for u in users {
+                            let (added, removed) = drive::reconcile(&db, &cfg, &u);
+                            if added + removed > 0 {
+                                info!(
+                                    "Documents index for {}: {} updated, {} removed",
+                                    u.username, added, removed
+                                );
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
         });
     }
 

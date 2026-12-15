@@ -42,6 +42,9 @@ pub struct Asset {
     pub device_asset_id: Option<String>,
     pub device_id: Option<String>,
     pub created_at: String,
+    /// Hardlink path inside the user's clean ftp/<user>/Photos or ftp/<user>/Videos folder.
+    /// `None` means the asset is not exposed through FTP/WebDAV/Samba yet.
+    pub sorted_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +65,33 @@ pub struct LibraryStats {
     pub total_bytes: i64,
 }
 
+/// Lightweight row used to answer FTP/WebDAV directory listings straight from SQLite
+/// instead of stat()-ing every file on the microSD card.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderEntry {
+    pub id: String,
+    pub filename: String,
+    pub file_size: i64,
+    pub taken_at: String,
+    pub original_path: String,
+    pub mime_type: String,
+    pub sorted_path: String,
+}
+
+/// One file or folder inside the user's WebDAV home (`ftp/<user>/Documents`), indexed so
+/// WebDAV listings/PROPFIND can be answered from SQLite instead of scanning the disk.
+#[derive(Debug, Clone, Serialize)]
+pub struct DriveEntry {
+    pub id: String,
+    pub rel_path: String,
+    pub parent: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub file_size: i64,
+    pub modified_at: String,
+    pub mime_type: String,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -71,7 +101,7 @@ impl Database {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
-            PRAGMA cache_size = -2000;
+            PRAGMA cache_size = -8000;
             PRAGMA temp_store = FILE;
             PRAGMA mmap_size = 0;
 
@@ -111,7 +141,8 @@ impl Database {
                 source TEXT NOT NULL DEFAULT 'upload',
                 device_asset_id TEXT,
                 device_id TEXT,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                sorted_path TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_assets_user_taken ON assets(user_id, taken_at DESC);
@@ -131,6 +162,21 @@ impl Database {
                 added_at TEXT NOT NULL,
                 PRIMARY KEY (album_id, asset_id)
             );
+
+            CREATE TABLE IF NOT EXISTS drive_entries (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                parent TEXT NOT NULL,
+                name TEXT NOT NULL,
+                is_dir INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                modified_at TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                UNIQUE(user_id, rel_path)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_drive_parent ON drive_entries(user_id, parent);
             ",
         )?;
 
@@ -139,12 +185,17 @@ impl Database {
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN device_id TEXT", []);
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN sha1_b64 TEXT", []);
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN duration_ms INTEGER", []);
+        let _ = conn.execute("ALTER TABLE assets ADD COLUMN sorted_path TEXT", []);
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(user_id, device_id, device_asset_id)",
             [],
         );
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_assets_sha1 ON assets(user_id, sha1_b64)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_sorted ON assets(user_id, sorted_path)",
             [],
         );
 
@@ -293,8 +344,9 @@ impl Database {
             "INSERT INTO assets (
                 id, user_id, original_path, thumb_path, filename, mime_type, media_type,
                 file_size, sha256, sha1_b64, width, height, taken_at, camera_make, camera_model,
-                latitude, longitude, is_favorite, source, device_asset_id, device_id, created_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                latitude, longitude, is_favorite, source, device_asset_id, device_id, created_at,
+                sorted_path
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             params![
                 asset.id,
                 asset.user_id,
@@ -318,6 +370,7 @@ impl Database {
                 asset.device_asset_id,
                 asset.device_id,
                 asset.created_at,
+                asset.sorted_path,
             ],
         )?;
         Ok(())
@@ -338,7 +391,7 @@ impl Database {
             "SELECT a.id, a.user_id, a.original_path, a.thumb_path, a.filename, a.mime_type,
                     a.media_type, a.file_size, a.sha256, a.sha1_b64, a.width, a.height, a.taken_at,
                     a.camera_make, a.camera_model, a.latitude, a.longitude, a.is_favorite,
-                    a.source, a.device_asset_id, a.device_id, a.created_at
+                    a.source, a.device_asset_id, a.device_id, a.created_at, a.sorted_path
              FROM assets a ",
         );
 
@@ -398,7 +451,7 @@ impl Database {
                 "SELECT id, user_id, original_path, thumb_path, filename, mime_type,
                         media_type, file_size, sha256, sha1_b64, width, height, taken_at,
                         camera_make, camera_model, latitude, longitude, is_favorite,
-                        source, device_asset_id, device_id, created_at
+                        source, device_asset_id, device_id, created_at, sorted_path
                  FROM assets WHERE id = ?1 AND user_id = ?2",
                 params![id, user_id],
                 Self::row_to_asset,
@@ -459,6 +512,197 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_asset_sorted_path(&self, id: &str, sorted_path: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE assets SET sorted_path = ?1 WHERE id = ?2",
+            params![sorted_path, id],
+        )?;
+        Ok(())
+    }
+
+    /// Directory listing for ftp/<user>/Photos or ftp/<user>/Videos answered from SQLite.
+    pub fn list_folder_entries(&self, user_id: &str, media_type: &str) -> Result<Vec<FolderEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, filename, file_size, taken_at, original_path, mime_type, sorted_path
+             FROM assets
+             WHERE user_id = ?1 AND media_type = ?2 AND sorted_path IS NOT NULL
+             ORDER BY filename COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map(params![user_id, media_type], |r| {
+            Ok(FolderEntry {
+                id: r.get(0)?,
+                filename: r.get(1)?,
+                file_size: r.get(2)?,
+                taken_at: r.get(3)?,
+                original_path: r.get(4)?,
+                mime_type: r.get(5)?,
+                sorted_path: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_folder_entry(&self, user_id: &str, sorted_path: &str) -> Result<Option<FolderEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let entry = conn
+            .query_row(
+                "SELECT id, filename, file_size, taken_at, original_path, mime_type, sorted_path
+                 FROM assets WHERE user_id = ?1 AND sorted_path = ?2 LIMIT 1",
+                params![user_id, sorted_path],
+                |r| {
+                    Ok(FolderEntry {
+                        id: r.get(0)?,
+                        filename: r.get(1)?,
+                        file_size: r.get(2)?,
+                        taken_at: r.get(3)?,
+                        original_path: r.get(4)?,
+                        mime_type: r.get(5)?,
+                        sorted_path: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(entry)
+    }
+
+    /// Rows whose hardlink is registered in ftp/<user>/Photos or Videos, for startup validation.
+    pub fn list_linked_paths(&self, user_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, sorted_path FROM assets
+             WHERE user_id = ?1 AND sorted_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Insert or refresh one file/folder in the WebDAV home index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_put(
+        &self,
+        user_id: &str,
+        rel_path: &str,
+        parent: &str,
+        name: &str,
+        is_dir: bool,
+        file_size: i64,
+        modified_at: &str,
+        mime_type: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO drive_entries
+                (id, user_id, rel_path, parent, name, is_dir, file_size, modified_at, mime_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(user_id, rel_path) DO UPDATE SET
+                parent = excluded.parent,
+                name = excluded.name,
+                is_dir = excluded.is_dir,
+                file_size = excluded.file_size,
+                modified_at = excluded.modified_at,
+                mime_type = excluded.mime_type",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                user_id,
+                rel_path,
+                parent,
+                name,
+                is_dir as i32,
+                file_size,
+                modified_at,
+                mime_type
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Children of one WebDAV home folder (parent = "" for the root).
+    pub fn drive_list(&self, user_id: &str, parent: &str) -> Result<Vec<DriveEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, rel_path, parent, name, is_dir, file_size, modified_at, mime_type
+             FROM drive_entries WHERE user_id = ?1 AND parent = ?2",
+        )?;
+        let rows = stmt.query_map(params![user_id, parent], drive_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn drive_get(&self, user_id: &str, rel_path: &str) -> Result<Option<DriveEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let entry = conn
+            .query_row(
+                "SELECT id, rel_path, parent, name, is_dir, file_size, modified_at, mime_type
+                 FROM drive_entries WHERE user_id = ?1 AND rel_path = ?2 LIMIT 1",
+                params![user_id, rel_path],
+                drive_row,
+            )
+            .optional()?;
+        Ok(entry)
+    }
+
+    /// Remove one entry, or a whole subtree when `prefix` is a folder.
+    pub fn drive_remove(&self, user_id: &str, rel_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM drive_entries WHERE user_id = ?1 AND rel_path = ?2",
+            params![user_id, rel_path],
+        )?;
+        conn.execute(
+            "DELETE FROM drive_entries WHERE user_id = ?1 AND rel_path LIKE ?2 || '/%'",
+            params![user_id, rel_path],
+        )?;
+        Ok(())
+    }
+
+    /// All indexed paths for one user, used to prune entries whose file disappeared.
+    pub fn drive_paths(&self, user_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT rel_path FROM drive_entries WHERE user_id = ?1")?;
+        let rows = stmt.query_map(params![user_id], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// All assets of one media type, used once at startup to attach existing hardlinks
+    /// in Photos/Videos to their DB rows (so listings can be served from SQLite).
+    pub fn list_assets_for_linking(
+        &self,
+        user_id: &str,
+        media_type: &str,
+    ) -> Result<Vec<(String, String, String, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, filename, original_path, sorted_path
+             FROM assets WHERE user_id = ?1 AND media_type = ?2",
+        )?;
+        let rows = stmt.query_map(params![user_id, media_type], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn update_asset_dimensions_and_date(
         &self,
         id: &str,
@@ -509,7 +753,7 @@ impl Database {
             "SELECT id, user_id, original_path, thumb_path, filename, mime_type,
                     media_type, file_size, sha256, sha1_b64, width, height, taken_at,
                     camera_make, camera_model, latitude, longitude, is_favorite,
-                    source, device_asset_id, device_id, created_at
+                    source, device_asset_id, device_id, created_at, sorted_path
              FROM assets WHERE media_type = 'video' AND width IS NULL LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], Self::row_to_asset)?;
@@ -585,7 +829,7 @@ impl Database {
             "SELECT id, user_id, original_path, thumb_path, filename, mime_type,
                     media_type, file_size, sha256, sha1_b64, width, height, taken_at,
                     camera_make, camera_model, latitude, longitude, is_favorite,
-                    source, device_asset_id, device_id, created_at
+                    source, device_asset_id, device_id, created_at, sorted_path
              FROM assets WHERE thumb_path IS NULL ORDER BY taken_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], Self::row_to_asset)?;
@@ -776,6 +1020,85 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// rel_path -> (file_size, modified_at) for every indexed entry of one user.
+    pub fn drive_snapshot(
+        &self,
+        user_id: &str,
+    ) -> Result<std::collections::HashMap<String, (i64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, file_size, modified_at FROM drive_entries WHERE user_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (p, sz, m): (String, i64, String) = r?;
+            out.insert(p, (sz, m));
+        }
+        Ok(out)
+    }
+
+    /// Delete many entries in one transaction.
+    pub fn drive_remove_many(&self, user_id: &str, rel_paths: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for p in rel_paths {
+            tx.execute(
+                "DELETE FROM drive_entries WHERE user_id = ?1 AND rel_path = ?2",
+                params![user_id, p],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert many entries in one transaction: (rel_path, parent, name, is_dir, size, modified, mime).
+    pub fn drive_put_many(
+        &self,
+        user_id: &str,
+        items: &[(String, String, String, bool, i64, String, String)],
+    ) -> Result<()> {
+        // Small transactions so request handlers sharing this connection are never blocked
+        // for long by a big background reconcile.
+        for chunk in items.chunks(200) {
+            self.drive_put_chunk(user_id, chunk)?;
+        }
+        Ok(())
+    }
+
+    fn drive_put_chunk(
+        &self,
+        user_id: &str,
+        items: &[(String, String, String, bool, i64, String, String)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (rel, parent, name, is_dir, size, modified, mime) in items {
+            tx.execute(
+                "INSERT INTO drive_entries
+                    (id, user_id, rel_path, parent, name, is_dir, file_size, modified_at, mime_type)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(user_id, rel_path) DO UPDATE SET
+                    parent = excluded.parent, name = excluded.name, is_dir = excluded.is_dir,
+                    file_size = excluded.file_size, modified_at = excluded.modified_at,
+                    mime_type = excluded.mime_type",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    user_id,
+                    rel,
+                    parent,
+                    name,
+                    *is_dir as i32,
+                    size,
+                    modified,
+                    mime
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn row_to_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         Ok(Asset {
             id: r.get(0)?,
@@ -800,6 +1123,20 @@ impl Database {
             device_asset_id: r.get(19)?,
             device_id: r.get(20)?,
             created_at: r.get(21)?,
+            sorted_path: r.get(22)?,
         })
     }
+}
+
+fn drive_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DriveEntry> {
+    Ok(DriveEntry {
+        id: r.get(0)?,
+        rel_path: r.get(1)?,
+        parent: r.get(2)?,
+        name: r.get(3)?,
+        is_dir: r.get::<_, i64>(4)? != 0,
+        file_size: r.get(5)?,
+        modified_at: r.get(6)?,
+        mime_type: r.get(7)?,
+    })
 }

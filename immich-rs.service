@@ -11,6 +11,7 @@ Environment=IMMICH_RS_PORT=2283
 Environment=IMMICH_RS_DATA_DIR=/var/lib/immich-rs
 Environment=IMMICH_RS_LIBRARY_DIR=/var/lib/immich-rs/library
 Environment=IMMICH_RS_SCAN_INTERVAL=300
+Environment=IMMICH_RS_FTP_SCAN_INTERVAL=30
 Environment=IMMICH_RS_MAX_UPLOAD_MB=4096
 Environment=MALLOC_ARENA_MAX=2
 Restart=on-failure
