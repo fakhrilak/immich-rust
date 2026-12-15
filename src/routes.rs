@@ -30,6 +30,24 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
 const MANIFEST_JSON: &str = include_str!("../web/manifest.json");
+const LOGO_192: &[u8] = include_bytes!("../web/logo-192.png");
+const LOGO_512: &[u8] = include_bytes!("../web/logo-512.png");
+const APPLE_ICON: &[u8] = include_bytes!("../web/apple-touch-icon.png");
+const FAVICON: &[u8] = include_bytes!("../web/favicon.png");
+
+fn png_response(bytes: &'static [u8]) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+async fn serve_logo_192() -> Response { png_response(LOGO_192) }
+async fn serve_logo_512() -> Response { png_response(LOGO_512) }
+async fn serve_apple_icon() -> Response { png_response(APPLE_ICON) }
+async fn serve_favicon() -> Response { png_response(FAVICON) }
 
 pub fn build_router(state: AppState) -> Router {
     let max_bytes = state.config.max_upload_mb * 1024 * 1024;
@@ -40,6 +58,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/app.js", get(serve_js))
         .route("/styles.css", get(serve_css))
         .route("/manifest.json", get(serve_manifest))
+        .route("/logo-192.png", get(serve_logo_192))
+        .route("/logo-512.png", get(serve_logo_512))
+        .route("/apple-touch-icon.png", get(serve_apple_icon))
+        .route("/apple-touch-icon-precomposed.png", get(serve_apple_icon))
+        .route("/favicon.png", get(serve_favicon))
+        .route("/favicon.ico", get(serve_favicon))
         // Public health & auth
         .route("/api/health", get(health))
         .route("/api/auth/setup", post(setup_admin))
@@ -384,7 +408,21 @@ async fn list_assets(
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    Ok(Json(json!({ "assets": assets })))
+    let dmap = state.db.duration_map(&user.id).unwrap_or_default();
+    let mut arr = serde_json::to_value(&assets).unwrap_or_else(|_| json!([]));
+    if let Some(items) = arr.as_array_mut() {
+        for it in items.iter_mut() {
+            let ms = it
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|id| dmap.get(id).copied());
+            if let Some(ms) = ms {
+                it["duration_ms"] = json!(ms);
+            }
+        }
+    }
+
+    Ok(Json(json!({ "assets": arr })))
 }
 
 #[derive(Serialize)]

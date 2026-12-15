@@ -138,6 +138,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN device_asset_id TEXT", []);
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN device_id TEXT", []);
         let _ = conn.execute("ALTER TABLE assets ADD COLUMN sha1_b64 TEXT", []);
+        let _ = conn.execute("ALTER TABLE assets ADD COLUMN duration_ms INTEGER", []);
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_assets_device ON assets(user_id, device_id, device_asset_id)",
             [],
@@ -512,6 +513,54 @@ impl Database {
              FROM assets WHERE media_type = 'video' AND width IS NULL LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], Self::row_to_asset)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_asset_duration(&self, id: &str, duration_ms: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE assets SET duration_ms = ?1 WHERE id = ?2",
+            params![duration_ms, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn asset_has_duration(&self, id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT duration_ms FROM assets WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    pub fn duration_map(&self, user_id: &str) -> Result<std::collections::HashMap<String, i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, duration_ms FROM assets WHERE user_id = ?1 AND duration_ms IS NOT NULL AND duration_ms > 0",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn list_videos_missing_duration(&self, limit: i64) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, original_path FROM assets WHERE media_type = 'video' AND duration_ms IS NULL LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);

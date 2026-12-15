@@ -7,7 +7,9 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="manifest" href="/manifest.json" />
-  <title>Zilog Cloud · immich-rs</title>
+  <title>Zilog Cloud</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -15,8 +17,7 @@
   <div id="auth-view" class="auth-view hidden">
     <div class="auth-card">
       <div class="brand-logo auth-brand">
-        <svg class="brand-icon" viewBox="0 0 32 32" width="30" height="30"><circle cx="16" cy="8" r="5" fill="#fa2921"/><circle cx="23.5" cy="13.5" r="5" fill="#ffb400"/><circle cx="20.5" cy="22.5" r="5" fill="#18c249"/><circle cx="11.5" cy="22.5" r="5" fill="#1e83f7"/><circle cx="8.5" cy="13.5" r="5" fill="#a855f7"/></svg>
-        <span>immich</span>
+        <img class="brand-logo-img" src="/logo-192.png" alt="zilog" width="30" height="30" /><span>zilog</span>
       </div>
       <h2 id="auth-title">Sign In</h2>
       <p id="auth-subtitle" class="muted">Self-hosted photo &amp; video cloud</p>
@@ -36,8 +37,7 @@
     <!-- Desktop Sidebar -->
     <aside class="sidebar">
       <div class="brand-logo">
-        <svg class="brand-icon" viewBox="0 0 32 32" width="26" height="26"><circle cx="16" cy="8" r="5" fill="#fa2921"/><circle cx="23.5" cy="13.5" r="5" fill="#ffb400"/><circle cx="20.5" cy="22.5" r="5" fill="#18c249"/><circle cx="11.5" cy="22.5" r="5" fill="#1e83f7"/><circle cx="8.5" cy="13.5" r="5" fill="#a855f7"/></svg>
-        <span>immich</span>
+        <img class="brand-logo-img" src="/logo-192.png" alt="zilog" width="30" height="30" /><span>zilog</span>
       </div>
 
       <nav class="nav-list">
@@ -101,8 +101,7 @@
       <!-- Top Bar (Adaptive Desktop + iOS Frosted Mobile Header) -->
       <header class="topbar">
         <div class="mobile-brand">
-          <svg viewBox="0 0 32 32" width="24" height="24"><circle cx="16" cy="8" r="5" fill="#fa2921"/><circle cx="23.5" cy="13.5" r="5" fill="#ffb400"/><circle cx="20.5" cy="22.5" r="5" fill="#18c249"/><circle cx="11.5" cy="22.5" r="5" fill="#1e83f7"/><circle cx="8.5" cy="13.5" r="5" fill="#a855f7"/></svg>
-          <span>immich</span>
+          <img class="brand-logo-img" src="/logo-192.png" alt="zilog" width="26" height="26" /><span>zilog</span>
         </div>
 
         <div id="search-wrap" class="search-wrap">
@@ -276,6 +275,11 @@
               <p class="muted" style="margin:6px 0 12px;">Watched path: <code id="library-dir-label">-</code></p>
               <button id="scan-btn-2" class="btn-primary">Scan Library Now</button>
               <div id="scan-result" class="muted" style="margin-top:10px;"></div>
+            </div>
+
+            <div class="panel" style="margin-top:16px;">
+              <div class="panel-title">About</div>
+              <p class="muted" style="margin:6px 0 0;">Zilog Cloud · Version <strong style="color:var(--text);">3.4.2 zilog.build.34</strong></p>
             </div>
 
             <div id="admin-users-panel" class="hidden" style="margin-top:16px;">

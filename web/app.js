@@ -34,6 +34,16 @@ function formatBytes(bytes) {
   return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+function formatDuration(ms) {
+  if (!ms || ms <= 0) return "";
+  const total = Math.round(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
 function formatDateHeading(iso) {
   const d = new Date(iso);
   if (isNaN(d.getTime())) return "Unknown Date";
@@ -316,7 +326,7 @@ function renderTimeline() {
       if (asset.media_type === "video") {
         const b = document.createElement("span");
         b.className = "badge-video";
-        b.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polygon points="10 8.5 16 12 10 15.5 10 8.5" fill="currentColor" stroke="none"/></svg>`;
+        b.innerHTML = `<span>${formatDuration(asset.duration_ms)}</span><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polygon points="10 8.5 16 12 10 15.5 10 8.5" fill="currentColor" stroke="none"/></svg>`;
         card.appendChild(b);
       }
 
@@ -597,6 +607,7 @@ function openLightbox(idx) {
 
   const parts = [
     a.width && a.height ? `${a.width} × ${a.height}` : null,
+    a.media_type === "video" && a.duration_ms ? formatDuration(a.duration_ms) : null,
     formatBytes(a.file_size),
     [a.camera_make, a.camera_model].filter(Boolean).join(" ") || null,
     a.source === "scan" ? "Local Library" : "Uploaded",

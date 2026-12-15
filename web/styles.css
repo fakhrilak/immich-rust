@@ -433,9 +433,18 @@ button, .upload-label, select {
   right: 6px;
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   color: #fff;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.85));
   pointer-events: none;
+}
+.brand-logo-img {
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
 }
 .badge-synced {
   position: absolute;

@@ -210,6 +210,7 @@ pub struct VideoMeta {
     pub width: Option<i32>,
     pub height: Option<i32>,
     pub taken_at: Option<String>,
+    pub duration_ms: Option<i64>,
 }
 
 pub fn probe_video_meta(src: &Path) -> VideoMeta {
@@ -217,6 +218,7 @@ pub fn probe_video_meta(src: &Path) -> VideoMeta {
         width: None,
         height: None,
         taken_at: None,
+        duration_ms: None,
     };
     let out = match Command::new("ffprobe")
         .args([
@@ -225,7 +227,7 @@ pub fn probe_video_meta(src: &Path) -> VideoMeta {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height:stream_side_data=rotation:format_tags=creation_time",
+            "stream=width,height:stream_side_data=rotation:format=duration:format_tags=creation_time",
             "-of",
             "default=noprint_wrappers=1",
             &src.to_string_lossy(),
@@ -243,6 +245,12 @@ pub fn probe_video_meta(src: &Path) -> VideoMeta {
             meta.width = v.trim().parse().ok();
         } else if let Some(v) = line.strip_prefix("height=") {
             meta.height = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("duration=") {
+            if let Ok(secs) = v.trim().parse::<f64>() {
+                if secs.is_finite() && secs >= 0.0 {
+                    meta.duration_ms = Some((secs * 1000.0).round() as i64);
+                }
+            }
         } else if let Some(v) = line.strip_prefix("rotation=") {
             rotation = v.trim().parse().unwrap_or(0);
         } else if let Some(v) = line.strip_prefix("TAG:creation_time=") {
@@ -314,7 +322,17 @@ pub fn generate_video_thumbnail(src: &Path, thumb_dest: &Path) -> bool {
     }
 }
 
+/// Probe & store real video duration (ms) once per video. Stores 0 if probe fails so we never retry forever.
+pub fn ensure_video_duration(db: &Database, asset: &Asset) {
+    if asset.media_type != "video" || db.asset_has_duration(&asset.id) {
+        return;
+    }
+    let vm = probe_video_meta(Path::new(&asset.original_path));
+    let _ = db.update_asset_duration(&asset.id, vm.duration_ms.unwrap_or(0));
+}
+
 pub fn ensure_asset_thumbnail(db: &Database, config: &Config, asset: &Asset) -> Option<String> {
+    ensure_video_duration(db, asset);
     if let Some(ref tp) = asset.thumb_path {
         if Path::new(tp).exists() {
             return Some(tp.clone());
@@ -359,6 +377,18 @@ pub fn backfill_missing_thumbnails(db: &Database, config: &Config) {
                 }
             }
             info!("SHA-1 checksum backfill complete");
+        }
+    }
+
+    // Backfill real video durations (ms) via ffprobe so apps can show 0:42 before playing
+    if let Ok(rows) = db.list_videos_missing_duration(2000) {
+        if !rows.is_empty() {
+            info!("Probing durations for {} videos...", rows.len());
+            for (id, path) in rows {
+                let vm = probe_video_meta(Path::new(&path));
+                let _ = db.update_asset_duration(&id, vm.duration_ms.unwrap_or(0));
+            }
+            info!("Video duration backfill complete");
         }
     }
 

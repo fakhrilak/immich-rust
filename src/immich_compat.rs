@@ -172,11 +172,26 @@ pub fn user_to_immich_dto(u: &User) -> Value {
     })
 }
 
-fn asset_to_immich_dto(a: &Asset) -> Value {
+/// Immich v1 duration string "H:MM:SS.fffff" (parsed by mobile via toDuration())
+fn fmt_duration_v1(ms: i64) -> String {
+    let ms = ms.max(0);
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1000;
+    let frac = (ms % 1000) * 100;
+    format!("{}:{:02}:{:02}.{:05}", h, m, s, frac)
+}
+
+fn asset_to_immich_dto(a: &Asset, dur_ms: i64) -> Value {
     let asset_type = if a.media_type == "video" {
         "VIDEO"
     } else {
         "IMAGE"
+    };
+    let duration_str = if a.media_type == "video" {
+        fmt_duration_v1(dur_ms)
+    } else {
+        "0:00:00.00000".to_string()
     };
     json!({
         "id": a.id,
@@ -197,7 +212,7 @@ fn asset_to_immich_dto(a: &Asset) -> Value {
         "isArchived": false,
         "isTrashed": false,
         "visibility": "timeline",
-        "duration": "0:00:00.00000",
+        "duration": duration_str,
         "checksum": a.sha1_b64.clone().unwrap_or_else(|| sha256_hex_to_immich_checksum(&a.sha256)),
         "livePhotoVideoId": Value::Null,
         "stack": Value::Null,
@@ -301,12 +316,12 @@ async fn server_version() -> impl IntoResponse {
 async fn server_about() -> impl IntoResponse {
     let (major, minor, patch) = compat_version_tuple();
     Json(json!({
-        "version": format!("v{}.{}.{}", major, minor, patch),
+        "version": format!("v{}.{}.{} zilog.build.34", major, minor, patch),
         "versionUrl": "",
         "licensed": false,
-        "build": "immich-rs",
+        "build": "zilog.build.34",
         "buildUrl": "",
-        "repository": "immich-rs",
+        "repository": "zilog-cloud",
         "repositoryUrl": "",
         "sourceRef": "main",
         "sourceCommit": "",
@@ -326,7 +341,7 @@ async fn server_about() -> impl IntoResponse {
 async fn server_config(State(state): State<AppState>) -> impl IntoResponse {
     let is_init = state.db.user_count().unwrap_or(0) > 0;
     Json(json!({
-        "loginPageMessage": "immich-rs (Raspberry Pi)",
+        "loginPageMessage": "Zilog Cloud (Raspberry Pi)",
         "trashDays": 30,
         "oauthButtonText": "Login with OAuth",
         "isInitialized": is_init,
@@ -784,7 +799,9 @@ async fn immich_get_asset(
         .get_asset(&id, &user.id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(asset_to_immich_dto(&asset)))
+    let dmap = state.db.duration_map(&user.id).unwrap_or_default();
+    let dur = dmap.get(&asset.id).copied().unwrap_or(0);
+    Ok(Json(asset_to_immich_dto(&asset, dur)))
 }
 
 #[derive(Deserialize)]
@@ -878,6 +895,7 @@ async fn timeline_bucket(
         .db
         .list_assets(&user.id, false, None, None, None, 10000, 0)
         .unwrap_or_default();
+    let dmap = state.db.duration_map(&user.id).unwrap_or_default();
 
     let mut id = Vec::new();
     let mut city = Vec::new();
@@ -900,11 +918,12 @@ async fn timeline_bucket(
         if !prefix.is_empty() && !a.taken_at.starts_with(prefix) {
             continue;
         }
+        let dur_ms_for_asset = dmap.get(&a.id).copied().unwrap_or(0);
         id.push(a.id);
         city.push(Value::Null);
         country.push(Value::Null);
         duration.push(if a.media_type == "video" {
-            json!("0:00:10.00000")
+            json!(fmt_duration_v1(dur_ms_for_asset))
         } else {
             Value::Null
         });
@@ -1051,6 +1070,7 @@ async fn sync_stream(
             .unwrap_or_default();
 
         // Deduplicate by checksum so Immich mobile's UNIQUE(owner_id, checksum) & FK(remote_exif_entity -> remote_asset_entity) never fail
+        let dmap = state.db.duration_map(&user.id).unwrap_or_default();
         let mut seen_checksums = std::collections::HashSet::new();
         let mut assets = Vec::with_capacity(raw_assets.len());
         for a in raw_assets {
@@ -1067,11 +1087,13 @@ async fn sync_stream(
             let is_v2 = wants("AssetsV2");
             let ev_type = if is_v2 { "AssetV2" } else { "AssetV1" };
             for a in &assets {
+                let real_ms = dmap.get(&a.id).copied().unwrap_or(0);
                 let duration_val = if a.media_type == "video" {
                     if is_v2 {
-                        json!(10)
+                        // AssetV2 duration is integer MILLISECONDS (mobile: durationMs)
+                        json!(real_ms)
                     } else {
-                        json!("0:00:10.00000")
+                        json!(fmt_duration_v1(real_ms))
                     }
                 } else {
                     Value::Null
@@ -1231,7 +1253,11 @@ async fn immich_get_album(
         .db
         .list_assets(&user.id, false, None, None, Some(&id), 5000, 0)
         .unwrap_or_default();
-    let asset_dtos: Vec<Value> = assets.iter().map(asset_to_immich_dto).collect();
+    let dmap = state.db.duration_map(&user.id).unwrap_or_default();
+    let asset_dtos: Vec<Value> = assets
+        .iter()
+        .map(|a| asset_to_immich_dto(a, dmap.get(&a.id).copied().unwrap_or(0)))
+        .collect();
     Ok(Json(album_to_immich_dto(&al, &user, asset_dtos)))
 }
 
