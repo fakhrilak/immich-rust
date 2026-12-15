@@ -437,6 +437,17 @@ button, .upload-label, select {
   filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.85));
   pointer-events: none;
 }
+.badge-synced {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  color: rgba(255, 255, 255, 0.92);
+  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.9));
+  pointer-events: none;
+  z-index: 2;
+}
 .badge-fav-btn {
   position: absolute;
   bottom: 6px;

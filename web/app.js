@@ -335,6 +335,12 @@ function renderTimeline() {
       });
       card.appendChild(favBtn);
 
+      const syncBadge = document.createElement("span");
+      syncBadge.className = "badge-synced";
+      syncBadge.title = "Backed up in cloud";
+      syncBadge.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="9.5 14.5 11.5 16.5 15.5 12.5"/></svg>`;
+      card.appendChild(syncBadge);
+
       grid.appendChild(card);
     }
 
