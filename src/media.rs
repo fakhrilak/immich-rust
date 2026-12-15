@@ -523,13 +523,15 @@ pub fn ingest_file_prehashed(
 /// 1. Deduplicates against user's existing assets (replaces duplicate with 0-byte hardlink).
 /// 2. Extracts EXIF / ffprobe capture date (YYYY/YYYY-MM-DD).
 /// 3. Moves file into private per-user dated storage: uploads/<user_id>/<YYYY>/<YYYY-MM-DD>/<filename>
-///    and leaves a 0-byte hardlink in the user's FTP/WebDAV inbox so clients don't re-upload.
+///    and places a 0-byte hardlink neatly into ftp/<username>/photo/ or ftp/<username>/videos/
+///    so the FTP root stays clean while clients still see synced files.
 /// 4. Indexes into SQLite under `user_id` and returns the created Asset for thumbnail generation.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_and_organize_dated(
     db: &Database,
     config: &Config,
     user_id: &str,
+    ftp_root: &Path,
     incoming_path: &Path,
     filename: &str,
     prehashed: Option<(String, String)>,
@@ -547,7 +549,13 @@ pub fn ingest_and_organize_dated(
         None => compute_hashes(incoming_path)?,
     };
 
-    // Check per-user duplicate first; if duplicate, replace incoming file with 0-byte hardlink
+    let sub_folder = if media_type == "video" { "videos" } else { "photo" };
+    let sorted_dir = ftp_root.join(sub_folder);
+    let _ = fs::create_dir_all(&sorted_dir);
+    let sorted_link = sorted_dir.join(filename);
+
+    // Check per-user duplicate first; if duplicate, place 0-byte hardlink in photo/ or videos/
+    // and remove any stray copy at the FTP root.
     let existing_id = db
         .asset_exists_by_sha256(user_id, &sha256)?
         .or(db.find_asset_id_by_sha1(user_id, &sha1_b64)?);
@@ -555,8 +563,10 @@ pub fn ingest_and_organize_dated(
         if let Ok(Some(existing)) = db.get_asset(&eid, user_id) {
             let existing_path = Path::new(&existing.original_path);
             if existing_path != incoming_path && existing_path.exists() {
-                if fs::remove_file(incoming_path).is_ok() {
-                    let _ = fs::hard_link(existing_path, incoming_path);
+                let _ = fs::remove_file(incoming_path);
+                if sorted_link != existing_path {
+                    let _ = fs::remove_file(&sorted_link);
+                    let _ = fs::hard_link(existing_path, &sorted_link);
                 }
             }
         }
@@ -624,9 +634,12 @@ pub fn ingest_and_organize_dated(
         dest_path = dest_dir.join(format!("{}-{}.{}", stem, short_id, ext));
     }
 
-    // Move into dated storage, then leave a 0-byte hardlink in the user's private FTP/WebDAV inbox
+    // Move into dated storage, then place 0-byte hardlink neatly in ftp/<user>/(photo|videos)/
     fs::rename(incoming_path, &dest_path)?;
-    let _ = fs::hard_link(&dest_path, incoming_path);
+    if sorted_link.exists() {
+        let _ = fs::remove_file(&sorted_link);
+    }
+    let _ = fs::hard_link(&dest_path, &sorted_link);
 
     let asset = Asset {
         id: Uuid::new_v4().to_string(),

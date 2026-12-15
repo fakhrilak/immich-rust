@@ -165,9 +165,10 @@ async fn handle_client(state: AppState, stream: TcpStream) -> std::io::Result<()
 
                 if let Some((user, hash)) = auth_res {
                     if verify_password(arg, &hash) {
-                        // Strict per-user private FTP inbox (never shared with other users!)
+                        // Strict per-user private FTP inbox with clean photo/ and videos/ folders
                         let root = sess.state.config.ftp_user_dir(&user.username, &user.id);
-                        let _ = fs::create_dir_all(&root).await;
+                        let _ = fs::create_dir_all(root.join("photo")).await;
+                        let _ = fs::create_dir_all(root.join("videos")).await;
                         info!("FTP login: {} (root={})", user.username, root.display());
                         sess.root_dir = root;
                         sess.cwd = PathBuf::new();
@@ -289,8 +290,17 @@ async fn handle_authed_cmd(
         }
         "SIZE" => {
             if let Some((_, abs)) = sess.resolve_path(arg) {
-                if let Ok(m) = fs::metadata(&abs).await {
-                    if m.is_file() {
+                let candidate = if fs::metadata(&abs).await.map(|m| m.is_file()).unwrap_or(false) {
+                    Some(abs)
+                } else if let Some(fname) = abs.file_name() {
+                    let p1 = sess.root_dir.join("photo").join(fname);
+                    let p2 = sess.root_dir.join("videos").join(fname);
+                    if p1.is_file() { Some(p1) } else if p2.is_file() { Some(p2) } else { None }
+                } else {
+                    None
+                };
+                if let Some(p) = candidate {
+                    if let Ok(m) = fs::metadata(&p).await {
                         send_reply(out, &format!("213 {}", m.len())).await?;
                         return Ok(());
                     }
@@ -300,14 +310,25 @@ async fn handle_authed_cmd(
         }
         "MDTM" => {
             if let Some((_, abs)) = sess.resolve_path(arg) {
-                if let Ok(m) = fs::metadata(&abs).await {
-                    let dt = m
-                        .modified()
-                        .ok()
-                        .map(DateTime::<Utc>::from)
-                        .unwrap_or_else(Utc::now);
-                    send_reply(out, &format!("213 {}", dt.format("%Y%m%d%H%M%S"))).await?;
-                    return Ok(());
+                let candidate = if fs::metadata(&abs).await.map(|m| m.is_file()).unwrap_or(false) {
+                    Some(abs)
+                } else if let Some(fname) = abs.file_name() {
+                    let p1 = sess.root_dir.join("photo").join(fname);
+                    let p2 = sess.root_dir.join("videos").join(fname);
+                    if p1.is_file() { Some(p1) } else if p2.is_file() { Some(p2) } else { None }
+                } else {
+                    None
+                };
+                if let Some(p) = candidate {
+                    if let Ok(m) = fs::metadata(&p).await {
+                        let dt = m
+                            .modified()
+                            .ok()
+                            .map(DateTime::<Utc>::from)
+                            .unwrap_or_else(Utc::now);
+                        send_reply(out, &format!("213 {}", dt.format("%Y%m%d%H%M%S"))).await?;
+                        return Ok(());
+                    }
                 }
             }
             send_reply(out, "550 File not found").await?;
@@ -534,6 +555,7 @@ async fn handle_authed_cmd(
                     let cfg2 = sess.state.config.clone();
                     let sem = sess.state.thumb_sem.clone();
                     let uid = user.id.clone();
+                    let ftp_root = sess.root_dir.clone();
                     let p = abs.clone();
                     let fname = filename.clone();
                     let elapsed = started.elapsed().as_secs_f64();
@@ -545,7 +567,7 @@ async fn handle_authed_cmd(
 
                     tokio::spawn(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            ingest_and_organize_dated(&db, &cfg, &uid, &p, &fname, prehashed)
+                            ingest_and_organize_dated(&db, &cfg, &uid, &ftp_root, &p, &fname, prehashed)
                         })
                         .await;
 

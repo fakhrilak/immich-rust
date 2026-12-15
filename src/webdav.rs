@@ -43,9 +43,10 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request<Body>) ->
 
     let rel_path = extract_dav_rel_path(uri.path());
     let root_dir = user_dav_root(&state, &user);
-    if let Err(e) = fs::create_dir_all(&root_dir).await {
+    if let Err(e) = fs::create_dir_all(root_dir.join("photo")).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
+    let _ = fs::create_dir_all(root_dir.join("videos")).await;
 
     let target = match resolve_safe_path(&root_dir, &rel_path) {
         Some(p) => p,
@@ -349,6 +350,7 @@ async fn handle_put(state: &AppState, user: &User, target: &Path, body: Body) ->
         let cfg2 = state.config.clone();
         let sem = state.thumb_sem.clone();
         let uid = user.id.clone();
+        let ftp_root = user_dav_root(state, user);
         let p = target.to_path_buf();
         let fname = filename.clone();
         let elapsed = started.elapsed().as_secs_f64();
@@ -359,6 +361,7 @@ async fn handle_put(state: &AppState, user: &User, target: &Path, body: Body) ->
                     &db,
                     &cfg,
                     &uid,
+                    &ftp_root,
                     &p,
                     &fname,
                     Some((sha256_hex, sha1_b64)),
