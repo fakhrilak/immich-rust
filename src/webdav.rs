@@ -77,7 +77,7 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request<Body>) ->
     resp
 }
 
-fn user_dav_root(state: &AppState, user: &User) -> PathBuf {
+pub fn user_dav_root(state: &AppState, user: &User) -> PathBuf {
     state.config.ftp_user_dir(&user.username, &user.id)
 }
 
@@ -160,7 +160,7 @@ async fn authenticate_cached(state: &AppState, headers: &HeaderMap) -> Option<Us
     Some(user)
 }
 
-fn authenticate_basic(state: &AppState, headers: &HeaderMap) -> Option<User> {
+pub fn authenticate_basic(state: &AppState, headers: &HeaderMap) -> Option<User> {
     let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let b64 = auth.strip_prefix("Basic ")?.trim();
     let decoded = decode_base64(b64)?;
@@ -1005,7 +1005,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;

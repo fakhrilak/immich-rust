@@ -55,6 +55,11 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         // Static embedded web UI
         .route("/", get(serve_index))
+        .route("/videos", get(serve_index))
+        .route("/sync", get(serve_index))
+        .route("/favorites", get(serve_index))
+        .route("/albums", get(serve_index))
+        .route("/library", get(serve_index))
         .route("/app.js", get(serve_js))
         .route("/styles.css", get(serve_css))
         .route("/manifest.json", get(serve_manifest))
@@ -89,6 +94,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/web/albums", get(list_albums).post(create_album))
         .route("/api/web/albums/:id/assets", post(add_album_assets))
         .route("/api/web/albums/:id", delete(delete_album))
+        // Blog / Shared Notes (public reader + authenticated share API + integrated .zilog-notes)
+        .route("/blog", get(serve_blog_index))
+        .route("/blog/:id", get(serve_blog_post))
+        .route("/api/blog", get(api_list_blog_posts))
+        .route("/api/blog/notes", get(api_list_integrated_notes))
+        .route("/api/blog/dav-asset/*path", get(api_get_dav_asset))
+        .route(
+            "/api/blog/share",
+            post(api_share_blog_post).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
+        .route("/api/blog/:id", get(api_get_blog_post).delete(api_delete_blog_post))
+        .route("/api/blog/:id/assets/:filename", get(api_get_blog_asset))
         // Official Immich Mobile App API compatibility layer
         .merge(compat_router(&state))
         .fallback(api_fallback)
@@ -835,4 +852,677 @@ async fn delete_album(
         .delete_album(&album_id, &user.id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+// ============================================================================
+// Blog / Shared Notes (Public URL Reader + Expiration)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct ShareBlogAsset {
+    name: String,
+    mime_type: String,
+    data_base64: String,
+}
+
+#[derive(Deserialize)]
+struct ShareBlogRequest {
+    #[serde(default)]
+    note_path: Option<String>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    content_html: String,
+    expires_in_seconds: Option<i64>,
+    #[serde(default)]
+    assets: Vec<ShareBlogAsset>,
+}
+
+#[derive(Serialize)]
+struct IntegratedNoteItem {
+    path: String,
+    id: String,
+    title: String,
+    folder: String,
+    tags: Vec<String>,
+    updated_at: String,
+    thumbnail: Option<String>,
+    content_html: String,
+}
+
+fn extract_first_img_src(html: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let img_pos = lower.find("<img")?;
+    let after_img = &html[img_pos..];
+    let tag_end = after_img.find('>')?;
+    let tag = &after_img[..tag_end];
+    let tag_lower = tag.to_lowercase();
+    let src_pos = tag_lower.find("src=")?;
+    let rest = &tag[src_pos + 4..];
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let inner = &rest[1..];
+        let end = inner.find(quote)?;
+        let val = inner[..end].trim();
+        if !val.is_empty() && !val.starts_with("zilog-media://localhost/apple/") {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn parse_frontmatter_md(raw: &str, rel_path: &str) -> IntegratedNoteItem {
+    let mut id = rel_path.to_string();
+    let mut title = std::path::Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled")
+        .to_string();
+    let mut folder = std::path::Path::new(rel_path)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("Notes")
+        .to_string();
+    let mut tags: Vec<String> = Vec::new();
+    let mut updated_at = String::new();
+    let mut body = raw;
+
+    if let Some(rest) = raw.strip_prefix("---\n") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let fm = &rest[..end_idx];
+            body = rest[end_idx + 4..].trim_start_matches(['\r', '\n']);
+            for line in fm.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"');
+                    match key {
+                        "id" if !val.is_empty() => id = val.to_string(),
+                        "title" if !val.is_empty() => title = val.replace("\\\"", "\""),
+                        "folder" if !val.is_empty() => folder = val.to_string(),
+                        "updated_at" => updated_at = val.to_string(),
+                        "tags" => {
+                            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(v.trim()) {
+                                tags = parsed;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Rewrite zilog-media://localhost/webdav/<encoded> to /api/blog/dav-asset/<path>
+    let mut html = body.to_string();
+    while let Some(pos) = html.find("zilog-media://localhost/webdav/") {
+        let after = &html[pos + "zilog-media://localhost/webdav/".len()..];
+        let end = after
+            .find(|c: char| c == '"' || c == '\'' || c.is_whitespace() || c == '>')
+            .unwrap_or(after.len());
+        let encoded = &after[..end];
+        let decoded = urlencoding_decode_lossy(encoded);
+        let replacement = format!("/api/blog/dav-asset/{}", decoded.trim_start_matches('/'));
+        html = format!(
+            "{}{}{}",
+            &html[..pos],
+            replacement,
+            &after[end..]
+        );
+    }
+
+    let thumbnail = extract_first_img_src(&html);
+
+    IntegratedNoteItem {
+        path: rel_path.to_string(),
+        id,
+        title,
+        folder,
+        tags,
+        updated_at,
+        thumbnail,
+        content_html: html,
+    }
+}
+
+fn urlencoding_decode_lossy(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn api_list_integrated_notes(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let docs_dir = crate::webdav::user_dav_root(&state, &user).join("Documents");
+    let notes_root = if docs_dir.join(".zilog-notes").exists() {
+        docs_dir.join(".zilog-notes")
+    } else {
+        docs_dir.join("zilog-notes")
+    };
+
+    let mut notes = Vec::new();
+    if notes_root.exists() {
+        for entry in walkdir::WalkDir::new(&notes_root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if path.components().any(|c| c.as_os_str() == "_assets") {
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let rel = path
+                    .strip_prefix(&docs_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                notes.push(parse_frontmatter_md(&raw, &rel));
+            }
+        }
+    }
+    notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Json(json!({ "notes": notes }))
+}
+
+async fn api_get_dav_asset(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(raw_path): Path<String>,
+) -> Response {
+    let decoded = urlencoding_decode_lossy(&raw_path);
+    let clean = decoded.trim_start_matches('/');
+    let rel = std::path::Path::new(clean);
+    if clean.is_empty()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+    }
+    let full = crate::webdav::user_dav_root(&state, &user)
+        .join("Documents")
+        .join(rel);
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&full)
+                .first_or_octet_stream()
+                .to_string();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CACHE_CONTROL, "public, max-age=3600")
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Asset not found").into_response(),
+    }
+}
+
+fn resolve_blog_user(state: &AppState, headers: &axum::http::HeaderMap) -> Option<crate::db::User> {
+    if let Some(u) = crate::webdav::authenticate_basic(state, headers) {
+        return Some(u);
+    }
+    // Fallback to session cookie or Bearer token
+    if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = auth_val.strip_prefix("Bearer ").map(str::trim) {
+            if let Ok(Some(u)) = state.db.get_user_by_session(tok) {
+                return Some(u);
+            }
+        }
+    }
+    if let Some(cookie_str) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_str.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k == SESSION_COOKIE_NAME || k == IMMICH_COOKIE_NAME {
+                    if let Ok(Some(u)) = state.db.get_user_by_session(v.trim()) {
+                        return Some(u);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn api_share_blog_post(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ShareBlogRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let user = resolve_blog_user(&state, &headers)
+        .ok_or((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()))?;
+
+    let id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let docs_dir = crate::webdav::user_dav_root(&state, &user).join("Documents");
+
+    let (mut title, mut folder, mut tags, mut rewritten_html) =
+        (req.title.trim().to_string(), req.folder.trim().to_string(), req.tags.clone(), req.content_html.clone());
+
+    if let Some(ref np) = req.note_path {
+        let clean_np = np.trim_start_matches('/');
+        let rel_np = std::path::Path::new(clean_np);
+        let safe_np = !clean_np.is_empty()
+            && !rel_np
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir));
+        if safe_np {
+            if let Ok(raw_md) = std::fs::read_to_string(docs_dir.join(rel_np)) {
+                let parsed = parse_frontmatter_md(&raw_md, clean_np);
+                if title.is_empty() {
+                    title = parsed.title;
+                }
+                if folder.is_empty() {
+                    folder = parsed.folder;
+                }
+                if tags.is_empty() {
+                    tags = parsed.tags;
+                }
+                if rewritten_html.trim().is_empty() {
+                    rewritten_html = parsed.content_html;
+                }
+            }
+        }
+    }
+
+    if title.is_empty() {
+        title = "Untitled Note".to_string();
+    }
+    if folder.is_empty() {
+        folder = "Notes".to_string();
+    }
+
+    let expires_at = req.expires_in_seconds.and_then(|secs| {
+        if secs <= 0 {
+            None
+        } else {
+            Some((chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339())
+        }
+    });
+
+    let mut decoded_assets = Vec::new();
+    for asset in req.assets {
+        if let Some(bytes) = crate::webdav::decode_base64(&asset.data_base64) {
+            let safe_name: String = asset
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let placeholder = format!("__BLOG_ASSET__/{}", asset.name);
+            let public_url = format!("/api/blog/{id}/assets/{safe_name}");
+            rewritten_html = rewritten_html.replace(&placeholder, &public_url);
+            decoded_assets.push((safe_name, asset.mime_type, bytes));
+        }
+    }
+
+    // Also resolve any /api/blog/dav-asset/<rel> or __DAV_ASSET__/<rel> directly from disk on the server!
+    for prefix in ["/api/blog/dav-asset/", "__DAV_ASSET__/"] {
+        while let Some(pos) = rewritten_html.find(prefix) {
+            let after = &rewritten_html[pos + prefix.len()..];
+            let end = after
+                .find(|c: char| c == '"' || c == '\'' || c.is_whitespace() || c == '>')
+                .unwrap_or(after.len());
+            let rel_str = urlencoding_decode_lossy(&after[..end]);
+            let clean_rel = rel_str.trim_start_matches('/');
+            let rel_path = std::path::Path::new(clean_rel);
+            let mut replaced = String::new();
+            if !clean_rel.is_empty()
+                && !rel_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+            {
+                let full_disk = docs_dir.join(rel_path);
+                if let Ok(bytes) = std::fs::read(&full_disk) {
+                    let fname = full_disk
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("asset.png");
+                    let safe_name = format!("{}_{}", decoded_assets.len(), fname);
+                    let mime = mime_guess::from_path(&full_disk)
+                        .first_or_octet_stream()
+                        .to_string();
+                    replaced = format!("/api/blog/{id}/assets/{safe_name}");
+                    decoded_assets.push((safe_name, mime, bytes));
+                }
+            }
+            if replaced.is_empty() {
+                // Avoid infinite loop if file missing
+                replaced = format!("/missing-asset/{}", clean_rel);
+            }
+            rewritten_html = format!("{}{}{}", &rewritten_html[..pos], replaced, &after[end..]);
+        }
+    }
+
+    let post = state
+        .db
+        .create_blog_post(
+            &id,
+            &user.id,
+            &title,
+            &folder,
+            &tags,
+            &rewritten_html,
+            expires_at.as_deref(),
+            &decoded_assets,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "id": post.id,
+        "path": format!("/blog/{}", post.id),
+        "expires_at": post.expires_at,
+        "created_at": post.created_at,
+    })))
+}
+
+async fn api_list_blog_posts(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let posts = state
+        .db
+        .list_blog_posts(&user.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "posts": posts })))
+}
+
+async fn api_get_blog_post(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let post = state
+        .db
+        .get_blog_post(&id, true)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Shared note not found".to_string()))?;
+
+    if post.expired {
+        return Err((StatusCode::GONE, "This shared link has expired".to_string()));
+    }
+    Ok(Json(json!({ "post": post })))
+}
+
+async fn api_delete_blog_post(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let deleted = state
+        .db
+        .delete_blog_post(&id, &user.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn api_get_blog_asset(
+    State(state): State<AppState>,
+    Path((post_id, filename)): Path<(String, String)>,
+) -> Response {
+    match state.db.get_blog_asset(&post_id, &filename) {
+        Ok(Some((_, _, true))) => (StatusCode::GONE, "Link expired").into_response(),
+        Ok(Some((mime, bytes, false))) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .body(Body::from(bytes))
+            .unwrap(),
+        _ => (StatusCode::NOT_FOUND, "Asset not found").into_response(),
+    }
+}
+
+fn escape_html_str(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn blog_shell_html(title: &str, body_html: &str) -> String {
+    let safe_title = escape_html_str(title);
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{safe_title} — Zilog Blog</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <style>
+    :root {{ color-scheme: dark; }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      background: radial-gradient(1200px 600px at 15% -10%, rgba(255,79,94,0.08), transparent 60%), #09090b;
+      color: #e4e4e7;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .topbar {{
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(9,9,11,0.82); backdrop-filter: blur(16px);
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+      padding: 12px 24px;
+    }}
+    .topbar-inner {{
+      max-width: 980px; margin: 0 auto;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    }}
+    .brand {{ display: flex; align-items: center; gap: 10px; font-weight: 700; color: #fff; text-decoration: none; font-size: 15px; letter-spacing: -0.01em; }}
+    .brand-badge {{
+      width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #ff4f5e, #e11d48);
+      display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 14px;
+      box-shadow: 0 4px 14px rgba(255,79,94,0.35);
+    }}
+    .nav-actions {{ display: flex; align-items: center; gap: 10px; }}
+    .nav-link {{
+      color: #a1a1aa; text-decoration: none; font-size: 12.5px; font-weight: 500;
+      padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.1);
+      background: rgba(255,255,255,0.02); transition: all .15s;
+    }}
+    .nav-link:hover {{ color: #fff; border-color: rgba(255,255,255,0.25); background: rgba(255,255,255,0.06); }}
+    .container {{ max-width: 900px; margin: 36px auto; padding: 0 20px 80px; }}
+    .card {{
+      background: #111114; border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 16px; padding: 32px 36px; box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    }}
+    .meta {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; color: #a1a1aa; margin-bottom: 24px; padding-bottom: 18px; border-bottom: 1px solid rgba(255,255,255,0.07); }}
+    .badge {{ background: rgba(255,79,94,0.14); color: #ff6b78; border: 1px solid rgba(255,79,94,0.3); padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }}
+    .badge-ok {{ background: rgba(16,185,129,0.12); color: #34d399; border: 1px solid rgba(16,185,129,0.28); padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }}
+    .tag {{ background: rgba(255,255,255,0.06); color: #d4d4d8; padding: 2px 9px; border-radius: 6px; font-size: 11.5px; border: 1px solid rgba(255,255,255,0.06); }}
+    h1.post-title {{ margin: 0 0 12px; font-size: 28px; color: #fff; line-height: 1.25; letter-spacing: -0.02em; }}
+    .prose {{ font-size: 15px; color: #e4e4e7; line-height: 1.65; }}
+    .prose p {{ margin: 6px 0; }}
+    .prose h1, .prose h2, .prose h3 {{ color: #fff; margin-top: 22px; margin-bottom: 8px; letter-spacing: -0.01em; }}
+    .prose pre {{
+      position: relative; background: #18181b; border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 10px; padding: 14px 16px; overflow-x: auto; margin: 12px 0;
+    }}
+    .prose pre code {{ font-family: "SF Mono", Menlo, Monaco, Consolas, monospace; font-size: 13px; color: #34d399; line-height: 1.5; }}
+    .prose :not(pre) > code {{ font-family: "SF Mono", Menlo, monospace; background: #27272a; color: #f4f4f5; padding: 2px 6px; border-radius: 5px; font-size: 0.88em; }}
+    .prose img {{ max-width: 100%; height: auto; border-radius: 10px; margin: 12px 0; display: block; border: 1px solid rgba(255,255,255,0.08); }}
+    .prose a {{ color: #ff5c6a; text-decoration: underline; text-underline-offset: 2px; }}
+    .prose blockquote {{ border-left: 3px solid #ff4f5e; margin: 12px 0; padding: 8px 16px; background: rgba(255,255,255,0.03); border-radius: 0 8px 8px 0; color: #d4d4d8; }}
+    .prose table {{ border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 13.5px; }}
+    .prose th, .prose td {{ border: 1px solid rgba(255,255,255,0.1); padding: 8px 12px; text-align: left; }}
+    .prose th {{ background: rgba(255,255,255,0.04); color: #fff; }}
+    .url-box {{ display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }}
+    .url-input {{
+      flex: 1; min-width: 220px; background: #09090b; border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 10px; padding: 11px 14px; color: #fff; font-size: 13.5px; outline: none;
+    }}
+    .url-input:focus {{ border-color: #ff4f5e; box-shadow: 0 0 0 3px rgba(255,79,94,0.15); }}
+    .btn {{
+      background: #ff4f5e; color: #fff; border: none; border-radius: 10px;
+      padding: 11px 20px; font-weight: 600; cursor: pointer; font-size: 13.5px; transition: background .15s;
+    }}
+    .btn:hover {{ background: #e11d48; }}
+    .post-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }}
+    .post-card {{
+      display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+      background: #111114; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px;
+      padding: 18px 20px; text-decoration: none; color: inherit; transition: all .15s;
+    }}
+    .post-card:hover {{ border-color: rgba(255,79,94,0.55); transform: translateY(-1px); background: #151519; }}
+    @media (max-width: 640px) {{
+      .card {{ padding: 20px 18px; }}
+      h1.post-title {{ font-size: 22px; }}
+    }}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/blog"><span class="brand-badge">Z</span><span>Zilog Blog</span></a>
+      <div class="nav-actions">
+        <a class="nav-link" href="/blog">All Notes</a>
+        <a class="nav-link" href="/">Zilog Cloud</a>
+      </div>
+    </div>
+  </header>
+  <main class="container">{body_html}</main>
+</body>
+</html>"##
+    )
+}
+
+async fn serve_blog_index(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Html<String> {
+    if resolve_blog_user(&state, &headers).is_some() {
+        return Html(INDEX_HTML.to_string());
+    }
+
+    let posts = state.db.list_active_blog_posts().unwrap_or_default();
+    let list_html = if posts.is_empty() {
+        r#"<div class="card" style="margin-top:20px;text-align:center;color:#8e8e93;">No active shared notes published yet.</div>"#.to_string()
+    } else {
+        let cards: String = posts
+            .iter()
+            .map(|p| {
+                let safe_title = escape_html_str(&p.title);
+                let safe_folder = escape_html_str(&p.folder);
+                let safe_id = escape_html_str(&p.id);
+                let exp_label = match p.expires_at.as_deref() {
+                    Some(ts) => format!("Expires {}", escape_html_str(&ts[..ts.len().min(10)])),
+                    None => "Permanent".to_string(),
+                };
+                let thumb_html = match extract_first_img_src(&p.content_html) {
+                    Some(src) => format!(
+                        r##"<div style="height:152px;overflow:hidden;border-bottom:1px solid rgba(255,255,255,0.06);background:#09090b;"><img src="{}" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>"##,
+                        escape_html_str(&src)
+                    ),
+                    None => r##"<div style="height:152px;border-bottom:1px solid rgba(255,255,255,0.05);background:linear-gradient(135deg,#16161a,#0e0e11);"></div>"##.to_string(),
+                };
+                format!(
+                    r##"<a class="post-card" style="padding:0;overflow:hidden;" href="/blog/{safe_id}">
+                      {thumb_html}
+                      <div style="padding:16px 18px;display:flex;flex-direction:column;justify-content:space-between;flex:1;gap:12px;">
+                        <div>
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                            <span class="badge">{safe_folder}</span>
+                            <span style="font-size:11.5px;color:#71717a;">{views} views</span>
+                          </div>
+                          <div style="font-size:16px;font-weight:700;color:#fff;line-height:1.35;">{safe_title}</div>
+                        </div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:#a1a1aa;padding-top:10px;border-top:1px solid rgba(255,255,255,0.06);">
+                          <span>{exp_label}</span>
+                          <span style="color:#ff5c6a;font-weight:600;">Read →</span>
+                        </div>
+                      </div>
+                    </a>"##,
+                    views = p.views
+                )
+            })
+            .collect();
+        format!(r#"<div style="margin-top:28px;"><div style="font-size:13px;font-weight:600;color:#a1a1aa;text-transform:uppercase;letter-spacing:0.06em;">Published Notes ({})</div><div class="post-grid">{}</div></div>"#, posts.len(), cards)
+    };
+
+    let body = format!(
+        r##"
+    <div class="card">
+      <h1 class="post-title">Zilog Knowledge &amp; Blog</h1>
+      <p style="color:#a1a1aa;margin-top:4px;font-size:14px;">Shared technical notes &amp; documentation. Paste a share URL or select any published note below.</p>
+      <form class="url-box" onsubmit="event.preventDefault(); const v = document.getElementById('blog-url-in').value.trim(); if(!v) return; const m = v.match(/\/blog\/([^/?#]+)/); const id = m ? m[1] : v; window.location.href = '/blog/' + encodeURIComponent(id);">
+        <input id="blog-url-in" class="url-input" type="text" placeholder="https://.../blog/abc123def456 or post ID" />
+        <button class="btn" type="submit">Open URL</button>
+      </form>
+    </div>
+    {list_html}
+    "##
+    );
+    Html(blog_shell_html("Zilog Blog", &body))
+}
+
+async fn serve_blog_post(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.get_blog_post(&id, true) {
+        Ok(Some(post)) if post.expired => {
+            let body = r##"<div class="card"><h1 class="post-title">Link Expired</h1><p style="color:#a1a1aa;">This shared note URL has expired and is no longer available.</p><a class="nav-link" style="display:inline-block;margin-top:12px;" href="/blog">Open another URL</a></div>"##;
+            (StatusCode::GONE, Html(blog_shell_html("Link Expired", body))).into_response()
+        }
+        Ok(Some(post)) => {
+            let safe_title = escape_html_str(&post.title);
+            let safe_folder = escape_html_str(&post.folder);
+            let exp_label = match post.expires_at.as_deref() {
+                Some(ts) => format!("Expires: {}", escape_html_str(&ts[..ts.len().min(19)].replace('T', " "))),
+                None => "Permanent".to_string(),
+            };
+            let tags_html: String = post
+                .tags
+                .iter()
+                .map(|t| format!(r#"<span class="tag">#{}</span>"#, escape_html_str(t)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body = format!(
+                r##"<article class="card">
+                  <h1 class="post-title">{safe_title}</h1>
+                  <div class="meta">
+                    <span class="badge">{safe_folder}</span>
+                    <span>{exp_label}</span>
+                    <span>• {views} views</span>
+                    {tags_html}
+                  </div>
+                  <div class="prose">{content}</div>
+                </article>"##,
+                views = post.views,
+                content = post.content_html
+            );
+            (StatusCode::OK, Html(blog_shell_html(&post.title, &body))).into_response()
+        }
+        _ => {
+            let body = r##"<div class="card"><h1 class="post-title">Note Not Found</h1><p style="color:#a1a1aa;">The requested shared note does not exist or has been revoked.</p><a class="nav-link" style="display:inline-block;margin-top:12px;" href="/blog">Back to Blog</a></div>"##;
+            (StatusCode::NOT_FOUND, Html(blog_shell_html("Not Found", body))).into_response()
+        }
+    }
 }

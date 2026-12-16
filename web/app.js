@@ -124,7 +124,13 @@ function enterApp() {
     }, 10000);
   }
   loadAlbums();
-  loadAssets();
+  const pathView = window.location.pathname.replace(/^\/+/, "").split("/")[0];
+  const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library"];
+  if (validViews.includes(pathView) && pathView !== "timeline") {
+    switchView(pathView, false);
+  } else {
+    loadAssets();
+  }
 }
 
 $("auth-form").addEventListener("submit", async (e) => {
@@ -159,12 +165,25 @@ $("mobile-user-btn").addEventListener("click", () => switchView("library"));
 
 // Navigation
 document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => switchView(btn.dataset.view));
+  btn.addEventListener("click", () => switchView(btn.dataset.view, true));
 });
 
-function switchView(view) {
+window.addEventListener("popstate", () => {
+  const pathView = window.location.pathname.replace(/^\/+/, "").split("/")[0];
+  const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library"];
+  switchView(validViews.includes(pathView) ? pathView : "timeline", false);
+});
+
+function switchView(view, pushUrl = true) {
   state.view = view;
   if (view !== "timeline") state.activeAlbum = null;
+
+  if (pushUrl) {
+    const targetPath = view === "timeline" ? "/" : `/${view}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ view }, "", targetPath);
+    }
+  }
 
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === view);
@@ -176,6 +195,7 @@ function switchView(view) {
   );
   $("view-sync").classList.toggle("hidden", view !== "sync");
   $("view-albums").classList.toggle("hidden", view !== "albums");
+  $("view-blog").classList.toggle("hidden", view !== "blog");
   $("view-library").classList.toggle("hidden", view !== "library");
 
   if (["timeline", "favorites", "videos"].includes(view)) {
@@ -185,6 +205,8 @@ function switchView(view) {
     $("sync-user-label").textContent = state.user?.username || "-";
   } else if (view === "albums") {
     loadAlbums();
+  } else if (view === "blog") {
+    loadBlogPosts();
   } else if (view === "library") {
     loadStats();
     if (state.user?.role === "admin") loadUsers();
@@ -1076,6 +1098,232 @@ $("sync-start-btn").addEventListener("click", async () => {
       ? `Sync selesai: ${okCount} berhasil, ${failCount} gagal`
       : `Semua ${okCount} file berhasil disync!`
   );
+});
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function openBlogById(rawInput) {
+  const readerBox = $("blog-reader-box");
+  const trimmed = String(rawInput || "").trim();
+  if (!trimmed) return;
+  const m = trimmed.match(/\/blog\/([^/?#]+)/);
+  const id = m ? m[1] : trimmed;
+  readerBox.classList.remove("hidden");
+  readerBox.innerHTML = '<div class="muted" style="font-size:13px;">Loading shared note...</div>';
+  try {
+    const res = await fetch(`/api/blog/${encodeURIComponent(id)}`);
+    if (res.status === 410) {
+      readerBox.innerHTML = '<div style="color:#ff6b78;font-weight:700;font-size:16px;">Link Expired</div><p class="muted" style="margin-top:6px;font-size:13px;">This shared URL has expired and is no longer accessible.</p>';
+      return;
+    }
+    if (!res.ok) {
+      readerBox.innerHTML = '<div style="color:#ff6b78;font-weight:700;font-size:16px;">Note Not Found</div><p class="muted" style="margin-top:6px;font-size:13px;">Invalid or revoked share URL.</p>';
+      return;
+    }
+    const data = await res.json();
+    const p = data.post;
+    const exp = p.expires_at ? `Expires ${new Date(p.expires_at).toLocaleString()}` : "Permanent";
+    readerBox.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;padding-bottom:16px;margin-bottom:18px;border-bottom:1px solid rgba(255,255,255,0.08);">
+        <div>
+          <div style="font-size:11.5px;color:#8e8e93;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.05em;">Blog / ${escapeHtml(p.folder)}</div>
+          <h3 style="margin:0;font-size:22px;color:#fff;letter-spacing:-0.02em;">${escapeHtml(p.title)}</h3>
+          <div class="muted" style="font-size:12px;margin-top:6px;">${exp} · ${p.views} views</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <a href="/blog/${encodeURIComponent(p.id)}" target="_blank" class="btn-secondary small" style="text-decoration:none;border-radius:8px;">Open Public Page ↗</a>
+          <button type="button" class="btn-secondary small" style="border-radius:8px;" onclick="document.getElementById('blog-reader-box').classList.add('hidden')">Close</button>
+        </div>
+      </div>
+      <div class="blog-prose" style="line-height:1.6;color:#e4e4e7;font-size:14.5px;">${p.content_html}</div>
+    `;
+  } catch (err) {
+    readerBox.innerHTML = `<div style="color:#ff6b78;">Failed loading note: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function loadBlogPosts() {
+  const listEl = $("blog-posts-list");
+  const statsEl = $("blog-stats-bar");
+  listEl.innerHTML = '<div class="muted" style="font-size:13px;">Loading shared notes...</div>';
+  try {
+    const data = await api("/api/blog");
+    const notesRes = await api("/api/blog/notes").catch(() => ({ notes: [] }));
+    const posts = Array.isArray(data?.posts) ? data.posts : [];
+    const integratedNotes = Array.isArray(notesRes?.notes) ? notesRes.notes : [];
+    const activeCount = posts.filter((p) => !p.expired).length;
+    const totalViews = posts.reduce((acc, p) => acc + (Number(p.views) || 0), 0);
+
+    if (statsEl) {
+      statsEl.innerHTML = `
+        <div style="background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px;">
+          <div class="muted" style="font-size:11.5px;text-transform:uppercase;letter-spacing:0.05em;">Integrated Notes</div>
+          <div style="font-size:22px;font-weight:700;color:#fff;margin-top:4px;">${integratedNotes.length}</div>
+        </div>
+        <div style="background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px;">
+          <div class="muted" style="font-size:11.5px;text-transform:uppercase;letter-spacing:0.05em;">Active Share Links</div>
+          <div style="font-size:22px;font-weight:700;color:#34d399;margin-top:4px;">${activeCount}</div>
+        </div>
+        <div style="background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px;">
+          <div class="muted" style="font-size:11.5px;text-transform:uppercase;letter-spacing:0.05em;">Total Views</div>
+          <div style="font-size:22px;font-weight:700;color:#60a5fa;margin-top:4px;">${totalViews}</div>
+        </div>
+      `;
+    }
+
+    const extractThumb = (html) => {
+      const m = String(html || "").match(/<img[^>]+src=["']([^"']+)["']/i);
+      if (!m) return null;
+      const src = m[1].trim();
+      if (!src || src.startsWith("zilog-media://localhost/apple/")) return null;
+      return src;
+    };
+
+    const renderThumbBox = (src) =>
+      src
+        ? `<div style="height:152px;overflow:hidden;border-bottom:1px solid rgba(255,255,255,0.06);background:#09090b;"><img src="${escapeHtml(src)}" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>`
+        : `<div style="height:152px;border-bottom:1px solid rgba(255,255,255,0.05);background:linear-gradient(135deg,#16161a,#0e0e11);"></div>`;
+
+    const sharedSectionHtml = posts.length
+      ? `
+        <div style="grid-column:1/-1;font-size:12px;font-weight:700;color:#a1a1aa;text-transform:uppercase;letter-spacing:0.06em;margin-top:4px;">Published Share Links (${posts.length})</div>
+        ${posts
+          .map((p) => {
+            const shareUrl = `${window.location.origin}/blog/${p.id}`;
+            const thumb = extractThumb(p.content_html);
+            const pill = p.expired
+              ? '<span style="background:rgba(255,79,94,0.14);color:#ff6b78;border:1px solid rgba(255,79,94,0.3);padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;">EXPIRED</span>'
+              : p.expires_at
+              ? '<span style="background:rgba(16,185,129,0.14);color:#34d399;border:1px solid rgba(16,185,129,0.3);padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;">ACTIVE</span>'
+              : '<span style="background:rgba(59,130,246,0.14);color:#60a5fa;border:1px solid rgba(59,130,246,0.3);padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;">PERMANENT</span>';
+            const expText = p.expires_at ? new Date(p.expires_at).toLocaleString() : "Never expires";
+            return `
+              <div style="background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:14px;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;">
+                ${renderThumbBox(thumb)}
+                <div style="padding:16px 18px;display:flex;flex-direction:column;justify-content:space-between;flex:1;gap:12px;">
+                  <div>
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                      <span style="background:rgba(255,255,255,0.06);color:#d4d4d8;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;">${escapeHtml(p.folder)}</span>
+                      ${pill}
+                    </div>
+                    <div style="font-weight:700;color:#fff;font-size:15.5px;line-height:1.35;margin-bottom:6px;">${escapeHtml(p.title)}</div>
+                    <div class="muted" style="font-size:12px;">${expText} · ${p.views || 0} views</div>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;padding-top:12px;border-top:1px solid rgba(255,255,255,0.06);flex-wrap:wrap;">
+                    <button type="button" class="btn-primary small" style="border-radius:8px;" data-blog-read="${escapeHtml(p.id)}">Read</button>
+                    <a href="/blog/${escapeHtml(p.id)}" target="_blank" class="btn-secondary small" style="border-radius:8px;text-decoration:none;">Open ↗</a>
+                    <button type="button" class="btn-secondary small" style="border-radius:8px;" data-blog-copy="${escapeHtml(shareUrl)}">Copy URL</button>
+                    <button type="button" class="btn-danger small" style="border-radius:8px;margin-left:auto;" data-blog-del="${escapeHtml(p.id)}">Revoke</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      `
+      : "";
+
+    const notesSectionHtml = integratedNotes.length
+      ? `
+        <div style="grid-column:1/-1;font-size:12px;font-weight:700;color:#a1a1aa;text-transform:uppercase;letter-spacing:0.06em;margin-top:14px;">My Notes from .zilog-notes (${integratedNotes.length})</div>
+        ${integratedNotes
+          .map((n, idx) => `
+            <div style="background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:14px;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;">
+              ${renderThumbBox(n.thumbnail || extractThumb(n.content_html))}
+              <div style="padding:16px 18px;display:flex;flex-direction:column;justify-content:space-between;flex:1;gap:12px;">
+                <div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                    <span style="background:rgba(255,79,94,0.14);color:#ff6b78;border:1px solid rgba(255,79,94,0.28);padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;">${escapeHtml(n.folder)}</span>
+                    <span class="muted" style="font-size:11px;">${n.updated_at ? new Date(n.updated_at).toLocaleDateString() : ""}</span>
+                  </div>
+                  <div style="font-weight:700;color:#fff;font-size:15.5px;line-height:1.35;">${escapeHtml(n.title)}</div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;padding-top:10px;border-top:1px solid rgba(255,255,255,0.06);">
+                  <button type="button" class="btn-secondary small" style="border-radius:8px;" data-note-read="${idx}">Read Note</button>
+                  <button type="button" class="btn-primary small" style="border-radius:8px;margin-left:auto;" data-note-share="${idx}">Share URL</button>
+                </div>
+              </div>
+            </div>
+          `)
+          .join("")}
+      `
+      : '<div style="grid-column:1/-1;background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:24px;text-align:center;" class="muted">No synced notes found in .zilog-notes yet.</div>';
+
+    listEl.innerHTML = sharedSectionHtml + notesSectionHtml;
+
+    listEl.querySelectorAll("[data-note-read]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const n = integratedNotes[Number(btn.getAttribute("data-note-read"))];
+        if (!n) return;
+        const readerBox = $("blog-reader-box");
+        readerBox.classList.remove("hidden");
+        readerBox.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.08);">
+            <div>
+              <div style="font-size:11.5px;color:#8e8e93;margin-bottom:4px;text-transform:uppercase;">Notes / ${escapeHtml(n.folder)}</div>
+              <h3 style="margin:0;font-size:21px;color:#fff;">${escapeHtml(n.title)}</h3>
+            </div>
+            <button type="button" class="btn-secondary small" style="border-radius:8px;" onclick="document.getElementById('blog-reader-box').classList.add('hidden')">Close</button>
+          </div>
+          <div class="blog-prose" style="line-height:1.6;color:#e4e4e7;font-size:14.5px;">${n.content_html}</div>
+        `;
+        readerBox.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+
+    listEl.querySelectorAll("[data-note-share]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const n = integratedNotes[Number(btn.getAttribute("data-note-share"))];
+        if (!n) return;
+        const choice = window.prompt(
+          `Expire link for "${n.title}" in:\n1 = 1 Hour\n2 = 24 Hours\n3 = 7 Days\n4 = 30 Days\n0 = Permanent`,
+          "2"
+        );
+        if (choice === null) return;
+        const map = { "1": 3600, "2": 86400, "3": 604800, "4": 2592000, "0": null };
+        const expSecs = choice.trim() in map ? map[choice.trim()] : 86400;
+        const res = await api("/api/blog/share", {
+          method: "POST",
+          body: JSON.stringify({ note_path: n.path, expires_in_seconds: expSecs }),
+        });
+        const fullUrl = `${window.location.origin}${res.path}`;
+        await navigator.clipboard.writeText(fullUrl).catch(() => {});
+        showToast(`Shared! URL copied: ${fullUrl}`);
+        loadBlogPosts();
+      });
+    });
+
+    listEl.querySelectorAll("[data-blog-read]").forEach((btn) => {
+      btn.addEventListener("click", () => openBlogById(btn.getAttribute("data-blog-read")));
+    });
+    listEl.querySelectorAll("[data-blog-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(btn.getAttribute("data-blog-copy"));
+        showToast("Share URL copied!");
+      });
+    });
+    listEl.querySelectorAll("[data-blog-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-blog-del");
+        await api(`/api/blog/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showToast("Share link revoked");
+        loadBlogPosts();
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div style="color:#ff6b78;">Failed loading blog posts: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+$("blog-open-url-btn")?.addEventListener("click", () => {
+  openBlogById($("blog-url-lookup").value);
 });
 
 init();

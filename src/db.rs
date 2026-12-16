@@ -92,6 +92,20 @@ pub struct DriveEntry {
     pub mime_type: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlogPost {
+    pub id: String,
+    pub user_id: String,
+    pub title: String,
+    pub folder: String,
+    pub tags: Vec<String>,
+    pub content_html: String,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub views: i64,
+    pub expired: bool,
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -177,6 +191,26 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_drive_parent ON drive_entries(user_id, parent);
+
+            CREATE TABLE IF NOT EXISTS blog_posts (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                content_html TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                views INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS blog_assets (
+                post_id TEXT NOT NULL REFERENCES blog_posts(id) ON DELETE CASCADE,
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (post_id, filename)
+            );
             ",
         )?;
 
@@ -1139,4 +1173,193 @@ fn drive_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DriveEntry> {
         modified_at: r.get(6)?,
         mime_type: r.get(7)?,
     })
+}
+
+fn is_post_expired(expires_at: &Option<String>) -> bool {
+    let Some(exp_str) = expires_at.as_deref() else {
+        return false;
+    };
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
+        return Utc::now() > dt.with_timezone(&Utc);
+    }
+    false
+}
+
+impl Database {
+    pub fn create_blog_post(
+        &self,
+        id: &str,
+        user_id: &str,
+        title: &str,
+        folder: &str,
+        tags: &[String],
+        content_html: &str,
+        expires_at: Option<&str>,
+        assets: &[(String, String, Vec<u8>)],
+    ) -> Result<BlogPost> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let tags_json = serde_json::to_string(tags)?;
+
+        tx.execute(
+            "INSERT INTO blog_posts (id, user_id, title, folder, tags_json, content_html, created_at, expires_at, views)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+            params![id, user_id, title, folder, tags_json, content_html, now, expires_at],
+        )?;
+
+        for (filename, mime_type, data) in assets {
+            tx.execute(
+                "INSERT OR REPLACE INTO blog_assets (post_id, filename, mime_type, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, filename, mime_type, data],
+            )?;
+        }
+
+        tx.commit()?;
+
+        let exp_opt = expires_at.map(|s| s.to_string());
+        let expired = is_post_expired(&exp_opt);
+        Ok(BlogPost {
+            id: id.to_string(),
+            user_id: user_id.to_string(),
+            title: title.to_string(),
+            folder: folder.to_string(),
+            tags: tags.to_vec(),
+            content_html: content_html.to_string(),
+            created_at: now,
+            expires_at: exp_opt,
+            views: 0,
+            expired,
+        })
+    }
+
+    pub fn get_blog_post(&self, id: &str, increment_views: bool) -> Result<Option<BlogPost>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, user_id, title, folder, tags_json, content_html, created_at, expires_at, views
+                 FROM blog_posts WHERE id = ?1",
+                params![id],
+                |r| {
+                    let tags_json: String = r.get(4)?;
+                    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                    let expires_at: Option<String> = r.get(7)?;
+                    let expired = is_post_expired(&expires_at);
+                    Ok(BlogPost {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        title: r.get(2)?,
+                        folder: r.get(3)?,
+                        tags,
+                        content_html: r.get(5)?,
+                        created_at: r.get(6)?,
+                        expires_at,
+                        views: r.get(8)?,
+                        expired,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(mut post) = row {
+            if increment_views && !post.expired {
+                let _ = conn.execute(
+                    "UPDATE blog_posts SET views = views + 1 WHERE id = ?1",
+                    params![id],
+                );
+                post.views += 1;
+            }
+            return Ok(Some(post));
+        }
+        Ok(None)
+    }
+
+    pub fn list_blog_posts(&self, user_id: &str) -> Result<Vec<BlogPost>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, title, folder, tags_json, content_html, created_at, expires_at, views
+             FROM blog_posts WHERE user_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| {
+            let tags_json: String = r.get(4)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let expires_at: Option<String> = r.get(7)?;
+            let expired = is_post_expired(&expires_at);
+            Ok(BlogPost {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                title: r.get(2)?,
+                folder: r.get(3)?,
+                tags,
+                content_html: r.get(5)?,
+                created_at: r.get(6)?,
+                expires_at,
+                views: r.get(8)?,
+                expired,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn list_active_blog_posts(&self) -> Result<Vec<BlogPost>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, title, folder, tags_json, content_html, created_at, expires_at, views
+             FROM blog_posts ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tags_json: String = r.get(4)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let expires_at: Option<String> = r.get(7)?;
+            let expired = is_post_expired(&expires_at);
+            Ok(BlogPost {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                title: r.get(2)?,
+                folder: r.get(3)?,
+                tags,
+                content_html: r.get(5)?,
+                created_at: r.get(6)?,
+                expires_at,
+                views: r.get(8)?,
+                expired,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).filter(|p| !p.expired).collect())
+    }
+
+    pub fn delete_blog_post(&self, id: &str, user_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute(
+            "DELETE FROM blog_posts WHERE id = ?1 AND user_id = ?2",
+            params![id, user_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn get_blog_asset(&self, post_id: &str, filename: &str) -> Result<Option<(String, Vec<u8>, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        let exp: Option<Option<String>> = conn
+            .query_row(
+                "SELECT expires_at FROM blog_posts WHERE id = ?1",
+                params![post_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(expires_at) = exp else {
+            return Ok(None);
+        };
+        if is_post_expired(&expires_at) {
+            return Ok(Some((String::new(), Vec::new(), true)));
+        }
+        let asset = conn
+            .query_row(
+                "SELECT mime_type, data FROM blog_assets WHERE post_id = ?1 AND filename = ?2",
+                params![post_id, filename],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        Ok(asset.map(|(m, d)| (m, d, false)))
+    }
 }
