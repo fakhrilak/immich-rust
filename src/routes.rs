@@ -977,6 +977,10 @@ fn parse_frontmatter_md(raw: &str, rel_path: &str) -> IntegratedNoteItem {
 
     let thumbnail = extract_first_img_src(&html);
 
+    // Aliasing rule: corp.bankmandiri.co.id -> zilog.zil
+    let title = title.replace("corp.bankmandiri.co.id", "zilog.zil");
+    let html = html.replace("corp.bankmandiri.co.id", "zilog.zil");
+
     IntegratedNoteItem {
         path: rel_path.to_string(),
         id,
@@ -1022,28 +1026,33 @@ async fn api_list_integrated_notes(
     };
 
     let mut notes = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     if notes_root.exists() {
-        for entry in walkdir::WalkDir::new(&notes_root)
+        let mut entries: Vec<_> = walkdir::WalkDir::new(&notes_root)
             .into_iter()
             .filter_map(|e| e.ok())
-        {
+            .filter(|e| e.path().is_file() && !e.path().components().any(|c| c.as_os_str() == "_assets") && e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+
+        // Sort by modification time descending so the latest file for an ID wins
+        entries.sort_by(|a, b| {
+            let meta_a = std::fs::metadata(a.path()).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let meta_b = std::fs::metadata(b.path()).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            meta_b.cmp(&meta_a)
+        });
+
+        for entry in entries {
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if path.components().any(|c| c.as_os_str() == "_assets") {
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
-            }
             if let Ok(raw) = std::fs::read_to_string(path) {
                 let rel = path
                     .strip_prefix(&docs_dir)
                     .unwrap_or(path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                notes.push(parse_frontmatter_md(&raw, &rel));
+                let note = parse_frontmatter_md(&raw, &rel);
+                if seen_ids.insert(note.id.clone()) {
+                    notes.push(note);
+                }
             }
         }
     }
