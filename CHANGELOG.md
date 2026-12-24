@@ -1,0 +1,170 @@
+# Changelog
+
+Semua perubahan penting pada `immich-rs` dicatat di file ini.
+Format mengacu pada [Semantic Versioning](https://semver.org/): setiap kali selesai build/perubahan fitur, naikkan versi minor/patch di `Cargo.toml` dan catat ringkasannya di sini.
+
+## [0.3.15] - 2026-12-24
+### Added
+- **Deteksi USB disconnect & alarm putus 30 detik (`src/iphone.rs`)**:
+  - Jika iPhone terputus di tengah proses sync (`Input/output error (os error 5)` atau `udid` hilang dari `idevice_id -l`), job langsung dihentikan (`state = "failed"`) tanpa spam retry file tersisa.
+  - Memutar alarm putus bernada berbeda (`C5 → G4` double-beep) di speaker server dengan **timeout 30 detik** (berhenti lebih cepat jika iPhone dicolok kembali).
+### Fixed
+- **Cache-Control thumbnail (`src/routes.rs`)**: diubah dari `public, max-age=31536000, immutable` menjadi `public, max-age=3600` agar thumbnail hasil regenerate tidak tersangkut 1 tahun di cache browser.
+
+## [0.3.14] - 2026-12-24
+### Fixed
+- **Decode penuh `.HEIC`/`.HEIF` dengan `heif-dec` (`libheif-plugin-libde265`) di `src/media.rs`**:
+  - Sebelumnya `ffmpeg` hanya mendekode 1 tile pertama (`512×512`) dari grid `6×8` Apple HEIC sehingga thumbnail dan preview lightbox terlihat seperti ke-crop di pojok kiri atas (`420×420`).
+  - Kini `generate_image_thumbnail()` memakai `heif-dec` untuk `.heic`/`.heif`, menghasilkan gambar penuh tanpa crop, orientasi benar, dimensi `width`/`height` asli di DB, serta resolusi preview `1024px` agar tajam di browser yang tidak mendukung HEIC native (Chrome/Firefox/Edge).
+
+## [0.3.13] - 2026-12-24
+### Fixed
+- **Perbaikan korupsi byte saat copy dari iPhone (`src/iphone.rs`)**:
+  - Akar masalah: `ifuse` tanpa `-s` (multi-threaded) mengalami race condition buffer FUSE mulai offset `262144` (`256 KiB`), membuat SHA-256 setiap pembacaan berbeda-beda dan menyebabkan error `Invalid NAL unit size` / `AAC` / gambar rusak.
+  - Kini `ifuse` dijalankan dalam mode single-threaded (`-s`).
+  - Transfer USB utama menggunakan `afcclient get` (`~18 MB/s`, SHA-256 deterministik 100%) dengan fallback `ifuse -s`.
+  - Ditambahkan `copy_iphone_file_with_retry()` (maks 3 percobaan, jeda 500ms) yang memverifikasi ukuran file, `media_looks_complete()`, dan sanity decode video (`ffmpeg -t 2 -v error`) sebelum file disimpan/di-ingest.
+
+## [0.3.12] - 2026-12-24
+### Fixed
+- **Fallback preview JPEG untuk foto `.HEIC` di Web UI (`web/app.js`)**: jika browser (Chrome/Firefox/Edge) gagal merender `image/heic` asli di lightbox, otomatis menampilkan versi JPEG (`/api/assets/:id/thumb`), sementara tombol Download tetap mengunduh file `.HEIC` asli.
+
+## [0.3.11] - 2026-12-24
+### Added
+- **Pilihan download Ori / Proxy di Web UI** (`web/index.html`, `web/app.js`): saat membuka video, tombol **Ori** mengunduh file asli utuh (`/api/assets/:id/original`) dan tombol **Proxy** mengunduh versi `1080p H.264` (`/api/assets/:id/video/playback`).
+### Fixed
+- **Tone-mapping HDR→SDR & kualitas tinggi pada video proxy (`src/media.rs`)**: mendeteksi video HDR/HLG/BT.2020/10-bit iPhone via `ffprobe`, lalu menerapkan filter `zscale` + `tonemap=hable:desat=0` + tag color-space `bt709` (`1080p`, `crf=22`, `preset=fast`) agar warna putih/highlight proxy akurat seperti aslinya.
+
+## [0.3.10] - 2026-12-24
+### Added
+- **Per-user background video proxy generator (`720p H.264 +faststart`)** di `/mnt/zilog-fs/immich-rs/encoded-video/<user_id>/<YYYY>/<YYYY-MM-DD>/<asset_id>.mp4` (0 byte di disk OS!):
+  - Hanya memproses video `>= encoded_video_min_mb` (default `20 MiB`), 1 video per siklus dengan `nice -n 10`.
+  - Dikontrol lewat `/etc/immich-rs/config.conf`: `encoded_video_enabled`, `encoded_video_dir`, `encoded_video_min_mb`, `encoded_video_height`, `encoded_video_crf`, `encoded_video_preset`.
+  - `serve_video_playback()` otomatis menyajikan proxy ringan dengan full HTTP `206` Range (`~4 Mbps`, instan di HP/Wi-Fi & kompatibel semua browser); file asli 4K tetap utuh untuk download di `/api/assets/:id/original`.
+  - Proxy ikut terhapus otomatis saat asset video dihapus.
+
+## [0.3.9] - 2026-12-24
+### Fixed
+- **Perbaikan playback video S3A di web & Immich mobile** (`src/storage.rs`, `src/routes.rs`):
+  - Sebelumnya setiap request `Range` (`0-1`, `0-`, seek) pada video EC di Zilog-FS memicu decode ulang seluruh objek (`4,7 detik` untuk 2-byte probe pada 55 MB!) dan buffering penuh ke RAM.
+  - Kini video S3A di-stream sekali ke `/var/lib/immich-rs/s3-cache/` (per-key mutex + auto-eviction LRU maks `512 MiB`, nol beban RAM), sehingga semua probe `Range` & seek berikutnya dilayani `< 1 ms` secara zero-copy.
+
+## [0.3.12] - 2026-12-24
+### Fixed
+- **Fallback preview JPEG untuk foto `.HEIC` di Web UI (`web/app.js`)**: jika browser (Chrome/Firefox/Edge) gagal merender `image/heic` asli di lightbox, otomatis menampilkan versi JPEG (`/api/assets/:id/thumb`), sementara tombol Download tetap mengunduh file `.HEIC` asli.
+
+## [0.3.11] - 2026-12-24
+### Added
+- **Pilihan download Ori / Proxy di Web UI** (`web/index.html`, `web/app.js`): saat membuka video, tombol **Ori** mengunduh file asli utuh (`/api/assets/:id/original`) dan tombol **Proxy** mengunduh versi `1080p H.264` (`/api/assets/:id/video/playback`).
+### Fixed
+- **Tone-mapping HDR→SDR & kualitas tinggi pada video proxy (`src/media.rs`)**: mendeteksi video HDR/HLG/BT.2020/10-bit iPhone via `ffprobe`, lalu menerapkan filter `zscale` + `tonemap=hable:desat=0` + tag color-space `bt709` (`1080p`, `crf=22`, `preset=fast`) agar warna putih/highlight proxy akurat seperti aslinya.
+
+## [0.3.10] - 2026-12-24
+### Added
+- **Per-user background video proxy generator (`720p H.264 +faststart`)** di `/mnt/zilog-fs/immich-rs/encoded-video/<user_id>/<YYYY>/<YYYY-MM-DD>/<asset_id>.mp4` (0 byte di disk OS!):
+  - Hanya memproses video `>= encoded_video_min_mb` (default `20 MiB`), 1 video per siklus dengan `nice -n 10`.
+  - Dikontrol lewat `/etc/immich-rs/config.conf`: `encoded_video_enabled`, `encoded_video_dir`, `encoded_video_min_mb`, `encoded_video_height`, `encoded_video_crf`, `encoded_video_preset`.
+  - `serve_video_playback()` otomatis menyajikan proxy ringan dengan full HTTP `206` Range (`~4 Mbps`, instan di HP/Wi-Fi & kompatibel semua browser); file asli 4K tetap utuh untuk download di `/api/assets/:id/original`.
+  - Proxy ikut terhapus otomatis saat asset video dihapus.
+
+## [0.3.9] - 2026-12-24
+### Added
+- **On-the-fly H.264 video streaming transcode** (`serve_video_playback()` di `src/routes.rs`, **0 byte di disk OS**):
+  - Dikontrol lewat `/etc/immich-rs/config.conf` tanpa rebuild: `video_transcode_enabled`, `video_transcode_height` (default `720`), `video_transcode_crf` (default `28`), `video_transcode_preset` (default `ultrafast`).
+  - Memutar video 4K HEVC (`IMG_1721.MOV` `55 Mbps`) sebagai stream H.264 fragmented MP4 ringan (`~4–6 Mbps`) yang kompatibel di semua browser & Wi-Fi HP; file asli tetap utuh untuk download di `/api/assets/:id/original`.
+
+## [0.3.8] - 2026-12-24
+### Fixed
+- **Cegah disk OS penuh di mode `s3a`**: `sync_asset_to_s3a()` (`src/media.rs`) kini ikut menghapus hardlink `sorted_path` di dalam `s3-staging/ftp/` setelah file sukses ter-upload ke Zilog-FS S3A.
+
+## [0.3.7] - 2026-12-24
+### Added
+- **Notifikasi bunyi chime berulang (`A5 -> D6 -> G6`) sampai iPhone dicabut** saat sync selesai (`done`):
+  - Speaker server via `aplay -q -D plughw:1,0` (`play_chime_until_unplugged()` di `src/iphone.rs`, berhenti otomatis begitu kabel iPhone dicabut).
+  - Browser/HP via Web Audio API (`playBrowserSyncChime()` di `web/app.js`).
+### Fixed
+- **Guard integritas `ifuse` (`src/iphone.rs`)**: verifikasi `copied_len == src_len` & `media::media_looks_complete()` sebelum ingest untuk mencegah file terpotong kelipatan `128 KiB` masuk ke database/S3A.
+- **UI Create Album (`web/app.js`)**: menambahkan `try/catch` + toast sukses/error serta dukungan tombol `Enter` pada input nama album.
+
+## [0.3.6] - 2026-12-24
+### Fixed
+- **Pertahankan tanggal asli file iPhone tanpa EXIF**: `import_from_dir()` (`src/iphone.rs`) kini meneruskan `mtime` asli dari file `DCIM/` iPhone sebagai `taken_at_override` ke `ingest_and_organize_dated_opts()`, sehingga screenshot `.PNG`, `.JPG`, dan `.MOV` tanpa metadata EXIF tidak lagi jatuh ke tanggal **Today**.
+
+## [0.3.5] - 2026-12-24
+### Added
+- **Remember this iPhone & Auto-Sync saat dicolok USB**:
+  - Tabel SQLite `iphone_trusted_devices` & `iphone_imported_files` (`src/db.rs`).
+  - Endpoint `POST /api/iphone/remember` & `DELETE /api/iphone/remember/:udid` (`src/iphone.rs`).
+  - Background USB watcher (`run_usb_auto_sync_watcher`) yang otomatis menjalankan sync begitu iPhone tersimpan dicolok ke server.
+  - **Fast-skip tanpa copy USB** untuk file `(udid, rel_path, file_size)` yang sudah pernah di-import.
+  - Tombol **Remember iPhone** / **Auto-Sync ✓ (Lupakan)** serta daftar **iPhone Tersimpan** di panel `/sync` (`web/index.html`, `web/app.js`).
+
+## [0.3.4] - 2026-12-24
+### Added
+- **Panel UI iPhone USB Direct Import di halaman `/sync`** (`web/index.html`, `web/app.js`):
+  - Akun tujuan selalu mengikuti **user yang sedang login** (`ftp/<username>/`), dipertegas dengan **modal konfirmasi** sebelum klik **Ya, Sync ke `<username>`** (menampilkan nama device, UDID, dan folder tujuan).
+  - Menampilkan status koneksi & paired iPhone, tombol **Refresh**, **Trust / Pair**, **Sync Semua**, progress bar live (`copied`/`processed`/`skipped`/`errors`), dan tombol **Cancel Import**.
+
+## [0.3.3] - 2026-12-24
+### Performance
+- **HTTP keep-alive pooling pada S3A client** (`src/storage.rs`): `s3_agent()` kini memakai `OnceLock<ureq::Agent>` singleton (`max_idle_connections(32)`, `max_idle_connections_per_host(16)`) sehingga tidak membuat koneksi TCP baru di setiap request thumbnail/video.
+- **Local thumbnail cache di mode `s3a`**: mengaktifkan `s3_cache_path()` (`/var/lib/immich-rs/s3-cache/<bucket>/<key>`) agar thumbnail S3A yang sudah pernah dibuka langsung dilayani dari disk lokal tanpa fetch HTTP ulang.
+- **Negative cache 404 (TTL 30s)** untuk objek S3A yang hilang agar scroll galeri dengan row legacy mati tidak membanjiri HTTP S3.
+- **Skip `Path::exists()` pada path legacy NFS saat `storage_mode = s3a`** di `serve_thumb` / `serve_original` / `fetch_file_bytes_for_user` agar tidak memicu RPC NFS yang lambat.
+- Menaikkan `max_blocking_threads` dari `4` menjadi `16` di `src/main.rs` agar pemuatan grid Photos/Videos tidak antre.
+
+## [0.3.2] - 2026-12-24
+### Fixed
+- **Re-upload memperbaiki file yang hilang tanpa menghilangkan metadata**: di `ingest_and_organize_dated_opts()` (`src/media.rs`), ketika SHA-256/SHA-1 cocok dengan row lama di `immich.db` **tetapi file fisik/S3A lamanya sudah hilang**, file upload baru kini disimpan dan `original_path`/`thumb_path` diperbarui pada **row lama** (`id` tetap sama), sehingga seluruh metadata (`is_favorite`, `taken_at`, EXIF/GPS, dan keanggotaan album di `album_assets`) tetap utuh 100%.
+
+## [0.3.1] - 2026-12-24
+### Fixed
+- `process_ftp_inbox()` kini memanggil `sync_asset_to_s3a()` saat `storage_mode = s3a`: file & thumbnail dari FTP diproses di staging lokal sementara lalu otomatis dikirim ke Zilog-FS S3A dan salinan staging lokal dihapus.
+- Pada `storage_mode = nfs`, semua file (`ftp`, `uploads`, `thumbs`, `library`) tetap langsung ditulis ke path NFS Zilog-FS tanpa staging lokal.
+
+## [0.3.0] - 2026-12-24
+### Added
+- **Import langsung dari iPhone via USB** (`src/iphone.rs`):
+  - `GET /api/iphone/status` (deteksi tool `usbmuxd`/`idevice_id`/`idevicepair`/`ideviceinfo`/`ifuse`, daftar device & job)
+  - `POST /api/iphone/pair` (trigger prompt **Trust This Computer** di iPhone)
+  - `POST /api/iphone/import` (background job copy `DCIM/` -> `ftp/<user>/`, lalu auto-sort ke `Photos/` & `Videos/`, dedup, thumbnail per-user bertanggal, dan sync S3A)
+  - `GET /api/iphone/jobs/:id` & `POST /api/iphone/jobs/:id/cancel`
+- **CRUD Album lengkap kompatibel Immich Mobile API**:
+  - `POST /api/albums`, `PATCH /api/albums/:id`, `DELETE /api/albums/:id`
+  - `PUT /api/albums/:id/assets` (add to album), `DELETE /api/albums/:id/assets` (remove from album)
+  - Web API: `PATCH /api/web/albums/:id`, `DELETE /api/web/albums/:id/assets`
+- Test suite baru `tests/test_07_iphone_and_albums.sh`.
+
+## [0.2.2] - 2026-12-24
+### Fixed
+- **Fix `Failed to load media: Authentication required` saat login di HTTPS/HTTP/2**: `extract_token_from_parts()` di `src/auth.rs` kini memakai `parts.headers.get_all(header::COOKIE)` agar tetap membaca `immich_rs_session` / `immich_access_token` ketika browser memecah cookie menjadi beberapa header `cookie:` terpisah (RFC 9113 §8.2.3).
+### Added
+- Test case `tests/test_06_web_login_cookie.sh` untuk memverifikasi login cookie web, multiple split `Cookie:` headers (HTTP/2), `/api/auth/me`, `/api/web/assets`, `/api/stats`, dan logout.
+
+## [0.2.1] - 2026-12-24
+### Fixed
+- `scan_library_sync()` pada mode `s3a` kini memakai kredensial S3 per-user milik `owner_user_id` (mis. `admin`) dari `/etc/zilog-fs/policies.toml`, bukan kredensial global fallback.
+
+## [0.2.0] - 2026-12-24
+### Added
+- **Pembacaan konfigurasi `/etc/immich-rs/config.conf`** (bisa di-override dengan `IMMICH_RS_CONFIG` dan env `IMMICH_RS_*`).
+- **SSL/TLS bawaan** (`tls_enabled`, `tls_cert`, `tls_key`, `port = 443`) menggunakan `axum-server` (`tls-rustls`), lengkap dengan listener **HTTP -> HTTPS redirect** (`http_redirect_port = 80`).
+- **Pemilihan mode penyimpanan (`storage_mode = local | nfs | s3a`)**:
+  - `local`: baca/tulis langsung dari path lokal.
+  - `nfs`: auto-mount `nfs_server` ke `nfs_mount_point` dengan `nfs_options` saat startup.
+  - `s3a`: client S3/S3A native berbasis AWS SigV4 (`AWS4-HMAC-SHA256`) langsung ke Zilog-FS (`s3_endpoint`, `s3_region`, `s3_bucket`, `s3_access_key`, `s3_secret_key`, `s3_force_path_style`, `s3_legacy_mount_prefix`).
+- **Integrasi permission Apache Ranger Zilog-FS (`/etc/zilog-fs/policies.toml`)**:
+  - Modul `src/policy.rs` membaca `[[users]]` dan `[[policies]]` dengan cache `(mtime, len)`.
+  - Mendukung kredensial S3 per-user (`s3_access_key` / `s3_secret_key`) dari `policies.toml` saat akses S3A.
+  - `deny` selalu mengalahkan `allow`, default-deny ketika ada rule yang mencakup path, dan `no_policy` fallback allow.
+  - Penegakan permission pada endpoint upload (`Write`), serve original/thumb (`Read`), delete (`Write`), dan Immich mobile upload (`Write`).
+  - Endpoint `GET /api/policy/check?path=<vpath>&perm=<read|write|execute>`.
+- **Upload & thumbnail per-user bertanggal**:
+  - `uploads/<user_id>/<YYYY>/<YYYY-MM-DD>/<uuid>.<ext>`
+  - `thumbs/<user_id>/<YYYY>/<YYYY-MM-DD>/<asset_id>.jpg`
+  - Sinkronisasi otomatis ke `s3a://<bucket>/...` pada mode `s3a`.
+- **Metadata tambahan di `GET /api/health`**: `storage_mode`, `tls_enabled`, `enforce_zilog_policies`, `zilog_policies_path`.
+- **Suite test produksi di `tests/`**: `run_all.sh`, `README.md`, dan `test_01` sampai `test_05`.
+
+## [0.1.0] - Initial
+- Server foto/video ringan berbasis Axum, SQLite, Web UI, FTP, WebDAV, dan kompatibilitas API Immich mobile.

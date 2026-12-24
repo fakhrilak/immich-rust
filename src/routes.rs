@@ -90,10 +90,31 @@ pub fn build_router(state: AppState) -> Router {
         // Stats & Local Folder Scan
         .route("/api/stats", get(get_stats))
         .route("/api/scan", post(trigger_scan))
+        .route("/api/policy/check", get(check_policy_endpoint))
+        // iPhone USB Direct Import (copies to ftp/<user>/ -> auto-sorts into Photos/ & Videos/)
+        .route("/api/iphone/status", get(crate::iphone::iphone_status))
+        .route("/api/iphone/pair", post(crate::iphone::iphone_pair))
+        .route("/api/iphone/import", post(crate::iphone::iphone_start_import))
+        .route("/api/iphone/remember", post(crate::iphone::iphone_remember))
+        .route(
+            "/api/iphone/remember/:udid",
+            delete(crate::iphone::iphone_forget),
+        )
+        .route("/api/iphone/jobs/:id", get(crate::iphone::iphone_job_status))
+        .route(
+            "/api/iphone/jobs/:id/cancel",
+            post(crate::iphone::iphone_job_cancel),
+        )
         // Albums (Web UI)
         .route("/api/web/albums", get(list_albums).post(create_album))
-        .route("/api/web/albums/:id/assets", post(add_album_assets))
-        .route("/api/web/albums/:id", delete(delete_album))
+        .route(
+            "/api/web/albums/:id/assets",
+            post(add_album_assets).delete(remove_album_assets),
+        )
+        .route(
+            "/api/web/albums/:id",
+            axum::routing::patch(rename_album_handler).delete(delete_album),
+        )
         // Blog / Shared Notes (public reader + authenticated share API + integrated .zilog-notes)
         .route("/blog", get(serve_blog_index))
         .route("/blog/:id", get(serve_blog_post))
@@ -166,7 +187,47 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "needs_setup": count == 0,
-        "library_dir": state.config.library_dir.to_string_lossy()
+        "storage_mode": state.config.storage_mode.as_str(),
+        "tls_enabled": state.config.tls_enabled,
+        "enforce_zilog_policies": state.config.enforce_zilog_policies,
+        "zilog_policies_path": state.config.zilog_policies_path.to_string_lossy(),
+        "library_dir": state.config.library_dir_raw
+    }))
+}
+
+#[derive(Deserialize)]
+struct PolicyCheckQuery {
+    path: String,
+    perm: Option<String>,
+}
+
+async fn check_policy_endpoint(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<PolicyCheckQuery>,
+) -> impl IntoResponse {
+    let perm = match q.perm.as_deref().unwrap_or("read").to_ascii_lowercase().as_str() {
+        "write" | "w" => crate::policy::Perm::Write,
+        "execute" | "exec" | "x" => crate::policy::Perm::Execute,
+        _ => crate::policy::Perm::Read,
+    };
+    let decision = crate::policy::evaluate_cached(
+        &state.config.zilog_policies_path,
+        &user.username,
+        &q.path,
+        perm,
+    );
+    let allowed = crate::policy::check_user_vpath(&state.config, &user, &q.path, perm);
+    Json(json!({
+        "user": user.username,
+        "path": q.path,
+        "perm": q.perm.unwrap_or_else(|| "read".to_string()),
+        "decision": match decision {
+            crate::policy::PolicyDecision::Allow => "allow",
+            crate::policy::PolicyDecision::Deny => "deny",
+            crate::policy::PolicyDecision::NoPolicy => "no_policy",
+        },
+        "allowed": allowed
     }))
 }
 
@@ -460,7 +521,33 @@ async fn upload_assets(
         errors: Vec::new(),
     };
 
-    let user_upload_dir = state.config.uploads_dir().join(&user.id);
+    // Enforce Zilog-FS Ranger write policy on this user's uploads path.
+    let (_, up_prefix) = state.config.s3_uploads_prefix();
+    let upload_vpath = format!(
+        "{}/{}/{}",
+        state.config.s3_bucket,
+        up_prefix.trim_matches('/'),
+        user.id
+    );
+    if !crate::policy::check_user_vpath(
+        &state.config,
+        &user,
+        &upload_vpath,
+        crate::policy::Perm::Write,
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Policy denied write access on {}", upload_vpath),
+        ));
+    }
+
+    let now = chrono::Utc::now();
+    let user_upload_dir = state
+        .config
+        .uploads_dir()
+        .join(&user.id)
+        .join(now.format("%Y").to_string())
+        .join(now.format("%Y-%m-%d").to_string());
     tokio::fs::create_dir_all(&user_upload_dir)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -525,21 +612,40 @@ async fn upload_assets(
         let db = state.db.clone();
         let cfg = state.config.clone();
         let uid = user.id.clone();
+        let uname = user.username.clone();
         let p = dest_path.clone();
         let fname = clean_name.clone();
 
-        let ingested = tokio::task::spawn_blocking(move || {
-            ingest_file(&db, &cfg, &uid, &p, &fname, "upload")
+        let ingested: anyhow::Result<
+            std::result::Result<Option<crate::db::Asset>, crate::storage::StorageError>,
+        > = tokio::task::spawn_blocking(move || {
+            let res = ingest_file(&db, &cfg, &uid, &p, &fname, "upload")?;
+            if let Some(asset) = res {
+                match crate::media::sync_asset_to_s3a(&db, &cfg, &uname, &asset) {
+                    Ok(synced) => Ok(Ok(Some(synced))),
+                    Err(e) => Ok(Err(e)),
+                }
+            } else {
+                Ok(Ok(None))
+            }
         })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         match ingested {
-            Ok(Some(_)) => result.uploaded += 1,
-            Ok(None) => {
+            Ok(Ok(Some(_))) => result.uploaded += 1,
+            Ok(Ok(None)) => {
                 // Duplicate photo: remove redundant uploaded file
                 let _ = tokio::fs::remove_file(&dest_path).await;
                 result.duplicates += 1;
+            }
+            Ok(Err(crate::storage::StorageError::AccessDenied(msg))) => {
+                let _ = tokio::fs::remove_file(&dest_path).await;
+                return Err((StatusCode::FORBIDDEN, msg));
+            }
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(&dest_path).await;
+                result.errors.push(format!("{}: {}", clean_name, e));
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&dest_path).await;
@@ -561,6 +667,62 @@ pub async fn serve_thumb(
         .get_asset(&id, &user.id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
         .ok_or((StatusCode::NOT_FOUND, "Asset not found"))?;
+
+    if !crate::policy::check_user_raw_path(
+        &state.config,
+        &user,
+        &asset.original_path,
+        crate::policy::Perm::Read,
+    ) {
+        return Err((StatusCode::FORBIDDEN, "Policy denied"));
+    }
+
+    if let Some(ref tp) = asset.thumb_path {
+        if !crate::policy::check_user_raw_path(
+            &state.config,
+            &user,
+            tp,
+            crate::policy::Perm::Read,
+        ) {
+            return Err((StatusCode::FORBIDDEN, "Policy denied"));
+        }
+        let is_legacy_nfs_in_s3a = state.config.is_s3a()
+            && state
+                .config
+                .s3_legacy_mount_prefix
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|p| tp.starts_with(p))
+                .unwrap_or(false);
+        if tp.starts_with("s3a://")
+            || tp.starts_with("s3://")
+            || is_legacy_nfs_in_s3a
+            || !std::path::Path::new(tp).exists()
+        {
+            let cfg = state.config.clone();
+            let u = user.clone();
+            let raw = tp.clone();
+            let fetched = tokio::task::spawn_blocking(move || {
+                crate::storage::fetch_file_bytes_for_user(&cfg, &u, &raw, None)
+            })
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Thumb task failed"))?;
+            match fetched {
+                Ok((bytes, _)) => {
+                    return Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header(header::CACHE_CONTROL, "public, max-age=3600")
+                        .body(Body::from(bytes))
+                        .unwrap());
+                }
+                Err(crate::storage::StorageError::AccessDenied(_)) => {
+                    return Err((StatusCode::FORBIDDEN, "Policy denied"));
+                }
+                Err(_) => {}
+            }
+        }
+    }
 
     let path = match asset.thumb_path.as_ref().filter(|p| std::path::Path::new(p).exists()) {
         Some(p) => p.clone(),
@@ -589,7 +751,7 @@ pub async fn serve_thumb(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
         .body(body)
         .unwrap())
 }
@@ -606,6 +768,89 @@ pub async fn serve_original(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
         .ok_or((StatusCode::NOT_FOUND, "Asset not found"))?;
 
+    if !crate::policy::check_user_raw_path(
+        &state.config,
+        &user,
+        &asset.original_path,
+        crate::policy::Perm::Read,
+    ) {
+        return Err((StatusCode::FORBIDDEN, "Policy denied"));
+    }
+
+    // Serve .mov as video/mp4 so Chrome/Edge/Firefox can play H.264/HEVC QuickTime inline
+    let content_type = if asset.mime_type == "video/quicktime" {
+        "video/mp4".to_string()
+    } else {
+        asset.mime_type.clone()
+    };
+
+    let range_spec: Option<(u64, Option<u64>)> = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.strip_prefix("bytes="))
+        .map(|spec| {
+            let mut parts = spec.split('-');
+            let start = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let end = parts
+                .next()
+                .and_then(|s| if s.is_empty() { None } else { s.parse().ok() });
+            (start, end)
+        });
+
+    let is_legacy_nfs_in_s3a = state.config.is_s3a()
+        && state
+            .config
+            .s3_legacy_mount_prefix
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| asset.original_path.starts_with(p))
+            .unwrap_or(false);
+    let is_remote = asset.original_path.starts_with("s3a://")
+        || asset.original_path.starts_with("s3://")
+        || is_legacy_nfs_in_s3a
+        || !std::path::Path::new(&asset.original_path).exists();
+
+    if is_remote {
+        let cfg = state.config.clone();
+        let u = user.clone();
+        let raw = asset.original_path.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            crate::storage::fetch_file_bytes_for_user(&cfg, &u, &raw, range_spec)
+        })
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Read task failed"))?;
+        match fetched {
+            Ok((bytes, Some(content_range))) => {
+                let len = bytes.len();
+                return Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .header(header::CONTENT_RANGE, content_range)
+                    .body(Body::from(bytes))
+                    .unwrap());
+            }
+            Ok((bytes, None)) => {
+                let len = bytes.len();
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .header(header::CACHE_CONTROL, "private, max-age=86400")
+                    .body(Body::from(bytes))
+                    .unwrap());
+            }
+            Err(crate::storage::StorageError::AccessDenied(_)) => {
+                return Err((StatusCode::FORBIDDEN, "Policy denied"));
+            }
+            Err(_) => {
+                return Err((StatusCode::NOT_FOUND, "File missing"));
+            }
+        }
+    }
+
     let mut file = File::open(&asset.original_path)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "File missing on disk"))?;
@@ -614,13 +859,6 @@ pub async fn serve_original(
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Metadata error"))?;
     let total_size = meta.len();
-
-    // Serve .mov as video/mp4 so Chrome/Edge/Firefox can play H.264/HEVC QuickTime inline
-    let content_type = if asset.mime_type == "video/quicktime" {
-        "video/mp4".to_string()
-    } else {
-        asset.mime_type.clone()
-    };
 
     if let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         if let Some(spec) = range_header.strip_prefix("bytes=") {
@@ -665,6 +903,171 @@ pub async fn serve_original(
         .unwrap())
 }
 
+/// Streams a video for playback:
+/// - If `video_transcode_enabled = true` (and no `?original=1`), transcodes on-the-fly via `ffmpeg`
+///   to lightweight fragmented H.264 MP4 piped directly to the client (**0 bytes on OS disk**).
+/// - Otherwise serves the original untouched file (`serve_original`).
+pub async fn serve_video_playback(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let asset = state
+        .db
+        .get_asset(&id, &user.id)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
+        .ok_or((StatusCode::NOT_FOUND, "Asset not found"))?;
+
+    if !crate::policy::check_user_raw_path(
+        &state.config,
+        &user,
+        &asset.original_path,
+        crate::policy::Perm::Read,
+    ) {
+        return Err((StatusCode::FORBIDDEN, "Policy denied"));
+    }
+
+    // 1. Prefer pre-encoded per-user lightweight proxy (faststart 720p H.264, full Range 206 support)
+    let proxy_path = crate::media::per_user_encoded_video_dest(
+        &state.config,
+        &asset.user_id,
+        &asset.taken_at,
+        &asset.id,
+    );
+    if proxy_path.exists() {
+        return serve_local_file_with_range(&proxy_path, "video/mp4", &headers).await;
+    }
+
+    if !state.config.video_transcode_enabled {
+        return serve_original(AuthUser(user), State(state), Path(id), headers).await;
+    }
+
+    let src_path = asset.original_path.clone();
+    if src_path.starts_with("s3a://")
+        || src_path.starts_with("s3://")
+        || !std::path::Path::new(&src_path).exists()
+    {
+        return serve_original(AuthUser(user), State(state), Path(id), headers).await;
+    }
+
+    let max_h = state.config.video_transcode_height.max(360);
+    let crf = state.config.video_transcode_crf.to_string();
+    let preset = state.config.video_transcode_preset.clone();
+    let scale_filter = format!("scale=-2:'min({},ih)'", max_h);
+
+    let mut child = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            &src_path,
+            "-vf",
+            &scale_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            &preset,
+            "-crf",
+            &crf,
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            "-f",
+            "mp4",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "pipe:1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg spawn failed"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stdout missing"))?;
+    let stream = ReaderStream::with_capacity(stdout, 128 * 1024);
+
+    // Keep `child` alive for the lifetime of the stream (dropped & killed on disconnect).
+    let body = Body::from_stream(futures_util::stream::unfold(
+        (stream, child),
+        |(mut s, c)| async move {
+            use futures_util::StreamExt;
+            s.next().await.map(|item| (item, (s, c)))
+        },
+    ));
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .unwrap())
+}
+
+async fn serve_local_file_with_range(
+    path: &std::path::Path,
+    content_type: &str,
+    headers: &HeaderMap,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let mut file = File::open(path)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "File missing on disk"))?;
+    let total_size = file
+        .metadata()
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Metadata error"))?
+        .len();
+
+    if let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_header.strip_prefix("bytes=") {
+            let mut parts = spec.split('-');
+            let start: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let end: u64 = parts
+                .next()
+                .and_then(|s| if s.is_empty() { None } else { s.parse().ok() })
+                .unwrap_or_else(|| total_size.saturating_sub(1))
+                .min(total_size.saturating_sub(1));
+            if start <= end && start < total_size {
+                let len = end - start + 1;
+                file.seek(std::io::SeekFrom::Start(start))
+                    .await
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Seek error"))?;
+                let stream = ReaderStream::with_capacity(file.take(len), 256 * 1024);
+                return Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {}-{}/{}", start, end, total_size),
+                    )
+                    .body(Body::from_stream(stream))
+                    .unwrap());
+            }
+        }
+    }
+
+    let stream = ReaderStream::with_capacity(file, 256 * 1024);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total_size.to_string())
+        .header(header::CACHE_CONTROL, "private, max-age=86400")
+        .body(Body::from_stream(stream))
+        .unwrap())
+}
+
 async fn toggle_favorite(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -683,11 +1086,56 @@ async fn delete_asset(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let asset = state
+        .db
+        .get_asset(&id, &user.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Asset not found".into()))?;
+
+    if !crate::policy::check_user_raw_path(
+        &state.config,
+        &user,
+        &asset.original_path,
+        crate::policy::Perm::Write,
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Policy denied write/delete access".into(),
+        ));
+    }
+
     let deleted = state
         .db
         .delete_asset(&id, &user.id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "Asset not found".into()))?;
+
+    if state.config.is_s3a() {
+        let cfg = state.config.clone();
+        let uname = user.username.clone();
+        let orig = deleted.original_path.clone();
+        let tp = deleted.thumb_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let creds = crate::policy::resolve_s3_creds(&cfg, Some(&uname));
+            if let Some((b, k)) = cfg.resolve_s3_key(&orig) {
+                let _ = crate::storage::s3_delete(&cfg, &creds, &b, &k);
+            }
+            if let Some(t) = tp {
+                if let Some((b, k)) = cfg.resolve_s3_key(&t) {
+                    let _ = crate::storage::s3_delete(&cfg, &creds, &b, &k);
+                }
+            }
+        })
+        .await;
+    } else if deleted.media_type == "video" {
+        let proxy = crate::media::per_user_encoded_video_dest(
+            &state.config,
+            &deleted.user_id,
+            &deleted.taken_at,
+            &deleted.id,
+        );
+        let _ = tokio::fs::remove_file(&proxy).await;
+    }
 
     if let Some(tp) = deleted.thumb_path {
         let _ = tokio::fs::remove_file(tp).await;
@@ -852,6 +1300,37 @@ async fn delete_album(
         .delete_album(&album_id, &user.id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn rename_album_handler(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(album_id): Path<String>,
+    Json(req): Json<CreateAlbumRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Album name required".into()));
+    }
+    let album = state
+        .db
+        .rename_album(&album_id, &user.id, name)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Album not found".into()))?;
+    Ok(Json(json!({ "album": album })))
+}
+
+async fn remove_album_assets(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(album_id): Path<String>,
+    Json(req): Json<AddAlbumAssetsRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let removed = state
+        .db
+        .remove_assets_from_album(&album_id, &user.id, &req.asset_ids)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "removed": removed })))
 }
 
 // ============================================================================

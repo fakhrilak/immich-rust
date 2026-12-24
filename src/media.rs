@@ -231,18 +231,51 @@ fn apply_orientation(img: image::DynamicImage, orientation: u32) -> image::Dynam
     }
 }
 
+fn is_heic_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "heic" | "heif"))
+        .unwrap_or(false)
+}
+
 fn generate_image_thumbnail(
     src: &Path,
     thumb_dest: &Path,
     orientation: u32,
 ) -> Result<(i32, i32)> {
-    let reader = ImageReader::open(src)?.with_guessed_format()?;
-    let img = reader.decode()?;
-    let img = apply_orientation(img, orientation);
+    let heic = is_heic_path(src);
+    let (img, eff_orientation) = if heic {
+        // Apple HEIC photos are stored as grids of 512x512 HEVC tiles.
+        // ffmpeg only decodes the first tile (top-left crop); heif-dec stitches all tiles
+        // and applies orientation properly.
+        let tmp_jpg = std::env::temp_dir().join(format!("immich-heic-{}.jpg", Uuid::new_v4()));
+        let status = Command::new("heif-dec")
+            .args(["-q", "85", &src.to_string_lossy(), &tmp_jpg.to_string_lossy()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let res = match status {
+            Ok(s) if s.success() && tmp_jpg.exists() => ImageReader::open(&tmp_jpg)
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r.with_guessed_format().map_err(anyhow::Error::from))
+                .and_then(|r| r.decode().map_err(anyhow::Error::from)),
+            Ok(s) => Err(anyhow::anyhow!("heif-dec failed (exit {:?})", s.code())),
+            Err(e) => Err(anyhow::anyhow!("heif-dec exec error: {}", e)),
+        };
+        let _ = fs::remove_file(&tmp_jpg);
+        (res?, 1u32)
+    } else {
+        let reader = ImageReader::open(src)?.with_guessed_format()?;
+        (reader.decode()?, orientation)
+    };
+    let img = apply_orientation(img, eff_orientation);
     let w = img.width() as i32;
     let h = img.height() as i32;
 
-    let thumb = img.resize(420, 420, FilterType::Triangle);
+    // HEIC falls back to thumbnail in browsers without native HEIC support (Chrome/Firefox/Edge),
+    // so keep HEIC previews slightly larger (1024px) for sharp lightbox viewing.
+    let max_dim = if heic { 1024 } else { 420 };
+    let thumb = img.resize(max_dim, max_dim, FilterType::Triangle);
     let rgb = thumb.to_rgb8();
     let mut out = File::create(thumb_dest)?;
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
@@ -387,6 +420,273 @@ pub fn ensure_video_duration(db: &Database, asset: &Asset) {
     let _ = db.update_asset_duration(&asset.id, vm.duration_ms.unwrap_or(0));
 }
 
+/// Computes per-user dated lightweight video proxy destination:
+/// `<encoded_video_dir>/<user_id>/<YYYY>/<YYYY-MM-DD>/<asset_id>.mp4`
+pub fn per_user_encoded_video_dest(
+    config: &Config,
+    user_id: &str,
+    taken_at: &str,
+    asset_id: &str,
+) -> PathBuf {
+    let (year_str, day_str) = date_parts(taken_at);
+    config
+        .encoded_video_dir()
+        .join(user_id)
+        .join(&year_str)
+        .join(&day_str)
+        .join(format!("{}.mp4", asset_id))
+}
+
+fn is_hdr_video(path: &str) -> bool {
+    let Ok(out) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=color_transfer,color_space,pix_fmt",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path,
+        ])
+        .output()
+    else {
+        return false;
+    };
+    let txt = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    txt.contains("arib-std-b67")
+        || txt.contains("smpte2084")
+        || txt.contains("bt2020")
+        || txt.contains("10le")
+}
+
+/// Generates one lightweight 720p H.264 `+faststart` playback proxy in the background
+/// (on NFS `encoded-video/<user_id>/<YYYY>/<YYYY-MM-DD>/<asset_id>.mp4`, 0 bytes on OS disk).
+/// Uses HDR->SDR Hable tone-mapping (`zscale` + `tonemap`) for iPhone HDR/HLG/BT.2020 videos
+/// so whites and highlights match the original video colors accurately.
+/// Returns the number of proxies encoded in this pass (at most 1 to stay gentle on CPU).
+pub fn encode_next_video_proxy(db: &Database, config: &Config) -> usize {
+    if !config.encoded_video_enabled || config.is_s3a() {
+        return 0;
+    }
+    let min_bytes = config.encoded_video_min_mb.saturating_mul(1024 * 1024) as i64;
+    let Ok(users) = db.list_users() else {
+        return 0;
+    };
+    let max_h = config.encoded_video_height.max(360);
+    let crf = config.encoded_video_crf.to_string();
+    let preset = config.encoded_video_preset.clone();
+
+    for user in users {
+        let Ok(assets) = db.list_assets(&user.id, false, Some("video"), None, None, 2000, 0) else {
+            continue;
+        };
+        for asset in assets {
+            if asset.file_size < min_bytes {
+                continue;
+            }
+            let src = Path::new(&asset.original_path);
+            if asset.original_path.starts_with("s3a://")
+                || asset.original_path.starts_with("s3://")
+                || !src.exists()
+            {
+                continue;
+            }
+            let dest = per_user_encoded_video_dest(config, &asset.user_id, &asset.taken_at, &asset.id);
+            if dest.exists() {
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+            }
+            let hdr = is_hdr_video(&asset.original_path);
+            let vf = if hdr {
+                format!(
+                    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,scale=-2:'min({},ih)'",
+                    max_h
+                )
+            } else {
+                format!("scale=-2:'min({},ih)'", max_h)
+            };
+            let tmp = dest.with_extension("mp4.tmp");
+            info!(
+                "Encoding video proxy ({}p H.264, hdr_tonemap={}): {} ({:.1} MiB) -> {}",
+                max_h,
+                hdr,
+                asset.filename,
+                asset.file_size as f64 / (1024.0 * 1024.0),
+                dest.display()
+            );
+            let status = Command::new("nice")
+                .args([
+                    "-n",
+                    "10",
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    &asset.original_path,
+                    "-vf",
+                    &vf,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    &preset,
+                    "-crf",
+                    &crf,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-ac",
+                    "2",
+                    "-movflags",
+                    "+faststart",
+                    "-f",
+                    "mp4",
+                    &tmp.to_string_lossy(),
+                ])
+                .status();
+            if matches!(status, Ok(s) if s.success() && tmp.exists()) {
+                let sz = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                if sz > 0 && fs::rename(&tmp, &dest).is_ok() {
+                    info!(
+                        "Encoded video proxy ready: {} ({:.1} MiB, {:.0}% of original)",
+                        asset.filename,
+                        sz as f64 / (1024.0 * 1024.0),
+                        (sz as f64 / asset.file_size.max(1) as f64) * 100.0
+                    );
+                    return 1;
+                }
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    0
+}
+
+/// Computes per-user dated thumbnail destination:
+/// `<thumbs_dir>/<user_id>/<YYYY>/<YYYY-MM-DD>/<asset_id>.jpg`
+pub fn per_user_thumb_dest(config: &Config, user_id: &str, taken_at: &str, asset_id: &str) -> PathBuf {
+    let (year_str, day_str) = if let Ok(dt) = DateTime::parse_from_rfc3339(taken_at) {
+        (dt.format("%Y").to_string(), dt.format("%Y-%m-%d").to_string())
+    } else {
+        let now = Utc::now();
+        (now.format("%Y").to_string(), now.format("%Y-%m-%d").to_string())
+    };
+    let dir = config
+        .thumbs_dir()
+        .join(user_id)
+        .join(&year_str)
+        .join(&day_str);
+    let _ = fs::create_dir_all(&dir);
+    dir.join(format!("{}.jpg", asset_id))
+}
+
+/// Computes `(year, yyyy-mm-dd)` from an ISO timestamp or falls back to UTC now.
+pub fn date_parts(taken_at: &str) -> (String, String) {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(taken_at) {
+        (dt.format("%Y").to_string(), dt.format("%Y-%m-%d").to_string())
+    } else {
+        let now = Utc::now();
+        (now.format("%Y").to_string(), now.format("%Y-%m-%d").to_string())
+    }
+}
+
+/// In `s3a` mode, uploads a newly ingested asset (and its thumbnail) to Zilog-FS S3A
+/// using the caller's per-user S3 credentials from `policies.toml` when configured.
+/// Updates `original_path` / `thumb_path` in SQLite to `s3a://<bucket>/...` URIs.
+pub fn sync_asset_to_s3a(
+    db: &Database,
+    config: &Config,
+    username: &str,
+    asset: &Asset,
+) -> Result<Asset, crate::storage::StorageError> {
+    if !config.is_s3a() {
+        return Ok(asset.clone());
+    }
+    let creds = crate::policy::resolve_s3_creds(config, Some(username));
+    let (year_str, day_str) = date_parts(&asset.taken_at);
+    let (up_bucket, up_prefix) = config.s3_uploads_prefix();
+    let (th_bucket, th_prefix) = config.s3_thumbs_prefix();
+
+    let mut updated = asset.clone();
+    let local_orig = Path::new(&asset.original_path);
+    if !asset.original_path.starts_with("s3a://") && local_orig.exists() {
+        let fname = local_orig
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&asset.filename);
+        let obj_key = format!(
+            "{}/{}/{}/{}/{}",
+            up_prefix.trim_matches('/'),
+            asset.user_id,
+            year_str,
+            day_str,
+            fname
+        );
+        crate::storage::s3_put_file(
+            config,
+            &creds,
+            &up_bucket,
+            &obj_key,
+            local_orig,
+            &asset.mime_type,
+        )?;
+        let uri = format!("s3a://{}/{}", up_bucket, obj_key);
+        let _ = db.update_asset_original_path(&asset.id, &uri);
+        updated.original_path = uri;
+        // Remove staging copy AND any hardlink inside s3-staging/ftp/ so the OS disk never fills up.
+        let _ = fs::remove_file(local_orig);
+        if let Some(ref sp) = asset.sorted_path {
+            let staging_prefix = config.s3_staging_dir().to_string_lossy().to_string();
+            if sp.starts_with(staging_prefix.as_str()) {
+                let _ = fs::remove_file(sp);
+            }
+        }
+    }
+
+    if let Some(ref tp) = asset.thumb_path {
+        let local_tp = Path::new(tp);
+        if !tp.starts_with("s3a://") && local_tp.exists() {
+            let thumb_key = format!(
+                "{}/{}/{}/{}/{}.jpg",
+                th_prefix.trim_matches('/'),
+                asset.user_id,
+                year_str,
+                day_str,
+                asset.id
+            );
+            crate::storage::s3_put_file(
+                config,
+                &creds,
+                &th_bucket,
+                &thumb_key,
+                local_tp,
+                "image/jpeg",
+            )?;
+            let thumb_uri = format!("s3a://{}/{}", th_bucket, thumb_key);
+            let _ = db.update_asset_thumb(&asset.id, &thumb_uri);
+            updated.thumb_path = Some(thumb_uri);
+            let _ = fs::remove_file(local_tp);
+        }
+    }
+
+    Ok(updated)
+}
+
 pub fn ensure_asset_thumbnail(db: &Database, config: &Config, asset: &Asset) -> Option<String> {
     ensure_video_duration(db, asset);
     if let Some(ref tp) = asset.thumb_path {
@@ -398,7 +698,7 @@ pub fn ensure_asset_thumbnail(db: &Database, config: &Config, asset: &Asset) -> 
     if !src.exists() {
         return None;
     }
-    let thumb_dest = config.thumbs_dir().join(format!("{}.jpg", asset.id));
+    let thumb_dest = per_user_thumb_dest(config, &asset.user_id, &asset.taken_at, &asset.id);
     let ok = if asset.media_type == "image" {
         let exif = read_exif(src);
         generate_image_thumbnail(src, &thumb_dest, exif.orientation).is_ok()
@@ -728,24 +1028,87 @@ pub fn ingest_and_organize_dated_opts(
         .asset_exists_by_sha256(user_id, &sha256)?
         .or(db.find_asset_id_by_sha1(user_id, &sha1_b64)?);
     if let Some(eid) = existing_id {
-        if let Ok(Some(existing)) = db.get_asset(&eid, user_id) {
-            let existing_path = Path::new(&existing.original_path);
-            if existing_path != incoming_path {
-                let _ = fs::remove_file(incoming_path);
-            }
-            if existing_path.exists() {
-                let link_path = match existing.sorted_path.as_deref() {
-                    Some(sp) if Path::new(sp).exists() => PathBuf::from(sp),
-                    _ => unique_link_path(&sorted_dir, filename, existing_path),
-                };
-                let linked = fs::hard_link(existing_path, &link_path).is_ok() || link_path.exists();
-                if linked {
-                    let _ = db.update_asset_sorted_path(
-                        &eid,
-                        Some(&link_path.to_string_lossy()),
-                    );
+        if let Ok(Some(mut existing)) = db.get_asset(&eid, user_id) {
+            let existing_is_s3 = existing.original_path.starts_with("s3a://")
+                || existing.original_path.starts_with("s3://");
+            let existing_alive = if existing_is_s3 {
+                if let Some((b, k)) = config.resolve_s3_key(&existing.original_path) {
+                    let owner_uname = db
+                        .list_users()
+                        .ok()
+                        .and_then(|us| us.into_iter().find(|u| u.id == user_id).map(|u| u.username));
+                    let creds = crate::policy::resolve_s3_creds(config, owner_uname.as_deref());
+                    matches!(crate::storage::s3_head(config, &creds, &b, &k), Ok(Some(_)))
+                } else {
+                    false
                 }
+            } else {
+                Path::new(&existing.original_path).exists()
+            };
+
+            if existing_alive {
+                let existing_path = Path::new(&existing.original_path);
+                if existing_path != incoming_path {
+                    let _ = fs::remove_file(incoming_path);
+                }
+                if !existing_is_s3 {
+                    let link_path = match existing.sorted_path.as_deref() {
+                        Some(sp) if Path::new(sp).exists() => PathBuf::from(sp),
+                        _ => unique_link_path(&sorted_dir, filename, existing_path),
+                    };
+                    let linked =
+                        fs::hard_link(existing_path, &link_path).is_ok() || link_path.exists();
+                    if linked {
+                        let _ = db.update_asset_sorted_path(
+                            &eid,
+                            Some(&link_path.to_string_lossy()),
+                        );
+                    }
+                }
+                return Ok(PrehashedIngest::Duplicate(eid));
             }
+
+            // Existing DB row's physical file is MISSING (e.g. after storage reset).
+            // Repair the file in place on the EXISTING row so ALL metadata
+            // (id, is_favorite, taken_at, camera info, GPS, album_assets) stays 100% intact!
+            let (year_str, day_str) = date_parts(&existing.taken_at);
+            let dest_dir = config
+                .uploads_dir()
+                .join(user_id)
+                .join(&year_str)
+                .join(&day_str);
+            fs::create_dir_all(&dest_dir)?;
+            let mut dest_path = dest_dir.join(filename);
+            if dest_path.exists() {
+                let stem = Path::new(filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("media");
+                let ext = Path::new(filename)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bin");
+                let short_id = &Uuid::new_v4().to_string()[..8];
+                dest_path = dest_dir.join(format!("{}-{}.{}", stem, short_id, ext));
+            }
+            fs::rename(incoming_path, &dest_path)?;
+            let link_path = unique_link_path(&sorted_dir, filename, &dest_path);
+            let linked = fs::hard_link(&dest_path, &link_path).is_ok() || link_path.exists();
+            let sorted_path = if linked {
+                Some(link_path.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            let dest_str = dest_path.to_string_lossy().to_string();
+            let _ = db.update_asset_original_path(&eid, &dest_str);
+            let _ = db.update_asset_sorted_path(&eid, sorted_path.as_deref());
+            existing.original_path = dest_str;
+            existing.sorted_path = sorted_path;
+            info!(
+                "Repaired missing file for existing asset {} (preserving favorite/album metadata): {}",
+                eid, existing.original_path
+            );
+            return Ok(PrehashedIngest::Created(existing));
         }
         return Ok(PrehashedIngest::Duplicate(eid));
     }
@@ -1086,6 +1449,20 @@ pub fn process_ftp_inbox(db: &Database, config: &Config, user: &User) -> usize {
                     asset.filename, asset.original_path
                 );
                 finalize_ingested_asset(db, config, &asset);
+                if config.is_s3a() {
+                    if let Ok(Some(fresh)) = db.get_asset(&asset.id, &user.id) {
+                        match sync_asset_to_s3a(db, config, &user.username, &fresh) {
+                            Ok(synced) => info!(
+                                "FTP inbox synced to S3A: {} -> {}",
+                                synced.filename, synced.original_path
+                            ),
+                            Err(e) => warn!(
+                                "FTP inbox S3A sync failed for {} (kept in local staging): {}",
+                                asset.filename, e
+                            ),
+                        }
+                    }
+                }
                 processed += 1;
             }
             Ok(PrehashedIngest::Duplicate(existing_id)) => {
@@ -1203,6 +1580,9 @@ pub fn backfill_sorted_paths(db: &Database, config: &Config, user: &User) -> usi
 
 /// Remove orphaned/aborted partial upload files older than 10 minutes that are not in SQLite.
 pub fn cleanup_orphan_uploads(db: &Database, config: &Config) {
+    if config.is_s3a() {
+        return;
+    }
     let known = match db.list_all_original_paths() {
         Ok(s) => s,
         Err(_) => return,
@@ -1272,7 +1652,6 @@ fn ingest_file_inner(
     }
 
     let id = Uuid::new_v4().to_string();
-    let thumb_path_buf = config.thumbs_dir().join(format!("{}.jpg", id));
 
     let mut width = None;
     let mut height = None;
@@ -1292,6 +1671,14 @@ fn ingest_file_inner(
     };
 
     let mut video_taken_at = None;
+    let mut taken_at_hint = exif
+        .taken_at
+        .clone()
+        .or(taken_at_override.clone())
+        .or_else(|| date_from_filename(filename))
+        .unwrap_or_else(|| file_mtime_iso(file_path));
+    let thumb_path_buf = per_user_thumb_dest(config, user_id, &taken_at_hint, &id);
+
     if sync_thumbnail {
         if media_type == "image" {
             match generate_image_thumbnail(file_path, &thumb_path_buf, exif.orientation) {
@@ -1312,6 +1699,9 @@ fn ingest_file_inner(
             width = vm.width;
             height = vm.height;
             video_taken_at = vm.taken_at;
+            if let Some(ref vt) = video_taken_at {
+                taken_at_hint = vt.clone();
+            }
             if generate_video_thumbnail(file_path, &thumb_path_buf) {
                 thumb_path = Some(thumb_path_buf.to_string_lossy().to_string());
             }
@@ -1323,7 +1713,7 @@ fn ingest_file_inner(
         .or(video_taken_at)
         .or(taken_at_override)
         .or_else(|| date_from_filename(filename))
-        .unwrap_or_else(|| file_mtime_iso(file_path));
+        .unwrap_or(taken_at_hint);
 
     let asset = Asset {
         id,
@@ -1357,6 +1747,53 @@ fn ingest_file_inner(
 
 pub fn scan_library_sync(db: &Database, config: &Config, owner_user_id: &str) -> ScanReport {
     let mut report = ScanReport::default();
+    if config.is_s3a() {
+        let (bucket, prefix) = config.s3_library_prefix();
+        let uri_prefix = format!("s3a://{}/{}/", bucket, prefix.trim_matches('/'));
+        info!("Scanning S3A library: {}", uri_prefix);
+        let owner_username = db
+            .list_users()
+            .ok()
+            .and_then(|users| users.into_iter().find(|u| u.id == owner_user_id).map(|u| u.username));
+        let creds = crate::policy::resolve_s3_creds(config, owner_username.as_deref());
+        match crate::storage::s3_list_v2(config, &creds, &bucket, &prefix) {
+            Ok(objs) => {
+                for obj in objs {
+                    let obj_path = Path::new(&obj.key);
+                    if classify_media(obj_path).is_none() {
+                        continue;
+                    }
+                    report.scanned_files += 1;
+                    let uri = format!("s3a://{}/{}", bucket, obj.key);
+                    match db.asset_exists_by_path(&uri) {
+                        Ok(true) => report.skipped_existing += 1,
+                        Ok(false) => {
+                            // Also check legacy mount path if configured
+                            if let Some(ref legacy) = config.s3_legacy_mount_prefix {
+                                let legacy_path = format!("{}/{}", legacy, obj.key);
+                                if matches!(db.asset_exists_by_path(&legacy_path), Ok(true)) {
+                                    report.skipped_existing += 1;
+                                    continue;
+                                }
+                            }
+                            report.skipped_existing += 1;
+                        }
+                        Err(_) => report.errors += 1,
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("S3A list failed for {}: {}", uri_prefix, e);
+                report.errors += 1;
+            }
+        }
+        info!(
+            "S3A scan complete: scanned={}, imported={}, skipped={}, errors={}",
+            report.scanned_files, report.imported, report.skipped_existing, report.errors
+        );
+        return report;
+    }
+
     if !config.library_dir.exists() {
         return report;
     }

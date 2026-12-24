@@ -164,6 +164,59 @@
         <!-- Sync & Remainder Checker -->
         <section id="view-sync" class="view-section hidden">
           <div class="page-pad">
+            <!-- iPhone USB Direct Import -->
+            <div class="panel" style="margin-bottom:18px;border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:16px 18px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+                <div>
+                  <h3 style="margin:0;font-size:1.02rem;">iPhone USB Direct Import</h3>
+                  <p class="muted" style="margin:3px 0 0;font-size:0.82rem;">
+                    Colok iPhone via USB → Trust → Import otomatis ke <code>ftp/<span id="iphone-ftp-user">-</span>/</code> (Photos &amp; Videos).
+                  </p>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="muted" style="font-size:0.82rem;">Akun Tujuan:</span>
+                  <span id="iphone-target-user-badge" style="background:rgba(59,130,246,0.18);color:#93c5fd;border:1px solid rgba(59,130,246,0.45);border-radius:999px;padding:4px 12px;font-size:0.82rem;font-weight:700;">-</span>
+                  <button id="iphone-refresh-btn" class="btn-ghost small" type="button">Refresh</button>
+                </div>
+              </div>
+              <div id="iphone-devices-box" class="muted" style="font-size:0.84rem;">Memeriksa koneksi iPhone...</div>
+              <div id="iphone-remembered-box" class="hidden" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);"></div>
+              <div id="iphone-job-box" class="hidden" style="margin-top:12px;">
+                <div class="upload-bar-top">
+                  <span id="iphone-job-label">Importing...</span>
+                  <span id="iphone-job-pct" class="muted">0%</span>
+                </div>
+                <div class="progress-track"><div id="iphone-job-bar" class="progress-fill"></div></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:0.8rem;">
+                  <span id="iphone-job-detail" class="muted"></span>
+                  <button id="iphone-cancel-btn" class="btn-ghost small hidden" type="button">Cancel Import</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- iPhone Sync Confirmation Modal -->
+            <div id="iphone-confirm-modal" class="hidden" style="position:fixed;inset:0;z-index:1200;background:rgba(0,0,0,0.72);display:flex;align-items:center;justify-content:center;padding:16px;">
+              <div style="width:100%;max-width:440px;background:#141419;border:1px solid rgba(255,255,255,0.14);border-radius:16px;padding:22px 24px;box-shadow:0 24px 64px rgba(0,0,0,0.6);">
+                <h3 style="margin:0 0 8px;font-size:1.12rem;color:#fff;">Konfirmasi Sync iPhone</h3>
+                <p class="muted" style="margin:0 0 14px;font-size:0.86rem;line-height:1.5;">
+                  Pastikan akun tujuan sudah benar sebelum memulai penyalinan semua foto &amp; video dari iPhone:
+                </p>
+                <div style="background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.4);border-radius:12px;padding:12px 14px;margin-bottom:14px;">
+                  <div style="font-size:0.75rem;color:#93c5fd;text-transform:uppercase;letter-spacing:0.04em;">Akun Tujuan (User Login)</div>
+                  <div id="iphone-modal-user" style="font-size:1.25rem;font-weight:700;color:#fff;margin-top:2px;">-</div>
+                  <div style="font-size:0.8rem;color:#cbd5e1;margin-top:4px;">Folder: <code id="iphone-modal-path">ftp/-/</code> (Photos &amp; Videos)</div>
+                  <div id="iphone-modal-device" class="muted" style="font-size:0.78rem;margin-top:6px;"></div>
+                </div>
+                <p class="muted" style="margin:0 0 18px;font-size:0.79rem;line-height:1.45;">
+                  Semua foto &amp; video dari <code>DCIM/</code> akan disync. File yang sudah ada dilewati otomatis; file hilang dipulihkan dengan metadata favorit &amp; album tetap utuh.
+                </p>
+                <div style="display:flex;justify-content:flex-end;gap:10px;">
+                  <button id="iphone-modal-cancel" class="btn-ghost" type="button">Batal</button>
+                  <button id="iphone-modal-confirm" class="btn-primary" type="button">Ya, Mulai Sync</button>
+                </div>
+              </div>
+            </div>
+
             <div class="section-header">
               <div>
                 <h2>Sync &amp; Remainder</h2>
@@ -388,9 +441,13 @@
           <option value="">+ Album</option>
         </select>
       </div>
-      <a id="lb-download" class="lb-action-btn" download title="Download">
+      <a id="lb-download" class="lb-action-btn" download title="Download Original">
         <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        <span>Save</span>
+        <span id="lb-download-label">Save</span>
+      </a>
+      <a id="lb-download-proxy" class="lb-action-btn hidden" download title="Download Proxy (1080p H.264)">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span>Proxy</span>
       </a>
       <button id="lb-delete" class="lb-action-btn danger" title="Delete">
         <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>

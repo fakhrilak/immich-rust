@@ -26,7 +26,7 @@ use crate::media::{
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use crate::routes::{read_linux_system_stats, serve_original, serve_thumb};
+use crate::routes::{read_linux_system_stats, serve_original, serve_thumb, serve_video_playback};
 use crate::AppState;
 
 pub fn compat_router(state: &AppState) -> Router<AppState> {
@@ -78,7 +78,7 @@ pub fn compat_router(state: &AppState) -> Router<AppState> {
         .route("/api/assets/device/:device_id", get(assets_by_device))
         .route("/api/assets/:id", get(immich_get_asset))
         .route("/api/assets/:id/thumbnail", get(immich_serve_thumbnail))
-        .route("/api/assets/:id/video/playback", get(serve_original))
+        .route("/api/assets/:id/video/playback", get(serve_video_playback))
         // Timeline (v1) & Sync Stream (v2)
         .route("/api/timeline/buckets", get(timeline_buckets))
         .route("/api/timeline/bucket", get(timeline_bucket))
@@ -89,8 +89,17 @@ pub fn compat_router(state: &AppState) -> Router<AppState> {
         )
         .route("/api/sync/full-sync", post(no_content))
         // Albums (Immich mobile)
-        .route("/api/albums", get(immich_list_albums))
-        .route("/api/albums/:id", get(immich_get_album))
+        .route("/api/albums", get(immich_list_albums).post(immich_create_album))
+        .route(
+            "/api/albums/:id",
+            get(immich_get_album)
+                .patch(immich_update_album)
+                .delete(immich_delete_album),
+        )
+        .route(
+            "/api/albums/:id/assets",
+            axum::routing::put(immich_add_album_assets).delete(immich_remove_album_assets),
+        )
         // Misc empty endpoints so mobile app loads cleanly
         .route("/api/memories", get(empty_array))
         .route("/api/people", get(empty_people))
@@ -504,6 +513,25 @@ async fn immich_upload_asset(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<Response, (StatusCode, String)> {
+    let (_, up_prefix) = state.config.s3_uploads_prefix();
+    let upload_vpath = format!(
+        "{}/{}/{}",
+        state.config.s3_bucket,
+        up_prefix.trim_matches('/'),
+        user.id
+    );
+    if !crate::policy::check_user_vpath(
+        &state.config,
+        &user,
+        &upload_vpath,
+        crate::policy::Perm::Write,
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Policy denied write access on {}", upload_vpath),
+        ));
+    }
+
     let user_upload_dir = state.config.uploads_dir().join(&user.id);
     tokio::fs::create_dir_all(&user_upload_dir)
         .await
@@ -1259,6 +1287,123 @@ async fn immich_get_album(
         .map(|a| asset_to_immich_dto(a, dmap.get(&a.id).copied().unwrap_or(0)))
         .collect();
     Ok(Json(album_to_immich_dto(&al, &user, asset_dtos)))
+}
+
+#[derive(Deserialize)]
+struct ImmichCreateAlbumRequest {
+    #[serde(rename = "albumName")]
+    album_name: String,
+    #[serde(rename = "assetIds", default)]
+    asset_ids: Vec<String>,
+}
+
+async fn immich_create_album(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ImmichCreateAlbumRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let name = req.album_name.trim();
+    if name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "albumName required".into()));
+    }
+    let id = Uuid::new_v4().to_string();
+    let al = state
+        .db
+        .create_album(&id, &user.id, name)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !req.asset_ids.is_empty() {
+        let _ = state.db.add_assets_to_album(&id, &user.id, &req.asset_ids);
+    }
+    let fresh = state
+        .db
+        .list_albums(&user.id)
+        .ok()
+        .and_then(|v| v.into_iter().find(|a| a.id == id))
+        .unwrap_or(al);
+    Ok((
+        StatusCode::CREATED,
+        Json(album_to_immich_dto(&fresh, &user, vec![])),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ImmichUpdateAlbumRequest {
+    #[serde(rename = "albumName")]
+    album_name: Option<String>,
+}
+
+async fn immich_update_album(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ImmichUpdateAlbumRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let Some(name) = req.album_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Err((StatusCode::BAD_REQUEST, "albumName required".into()));
+    };
+    let al = state
+        .db
+        .rename_album(&id, &user.id, &name)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Album not found".into()))?;
+    Ok(Json(album_to_immich_dto(&al, &user, vec![])))
+}
+
+async fn immich_delete_album(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let ok = state
+        .db
+        .delete_album(&id, &user.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if ok {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, "Album not found".into()))
+    }
+}
+
+#[derive(Deserialize)]
+struct ImmichAlbumIdsRequest {
+    ids: Vec<String>,
+}
+
+async fn immich_add_album_assets(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ImmichAlbumIdsRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _ = state
+        .db
+        .add_assets_to_album(&id, &user.id, &req.ids)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out: Vec<Value> = req
+        .ids
+        .iter()
+        .map(|aid| json!({ "id": aid, "success": true }))
+        .collect();
+    Ok(Json(out))
+}
+
+async fn immich_remove_album_assets(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ImmichAlbumIdsRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let _ = state
+        .db
+        .remove_assets_from_album(&id, &user.id, &req.ids)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out: Vec<Value> = req
+        .ids
+        .iter()
+        .map(|aid| json!({ "id": aid, "success": true }))
+        .collect();
+    Ok(Json(out))
 }
 
 async fn upload_profile_image(

@@ -177,6 +177,25 @@ impl Database {
                 PRIMARY KEY (album_id, asset_id)
             );
 
+            CREATE TABLE IF NOT EXISTS iphone_trusted_devices (
+                udid TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                username TEXT NOT NULL,
+                device_name TEXT,
+                auto_sync INTEGER NOT NULL DEFAULT 1,
+                last_sync_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS iphone_imported_files (
+                udid TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                user_id TEXT NOT NULL,
+                imported_at TEXT NOT NULL,
+                PRIMARY KEY (udid, rel_path, file_size)
+            );
+
             CREATE TABLE IF NOT EXISTS drive_entries (
                 id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -542,6 +561,15 @@ impl Database {
         conn.execute(
             "UPDATE assets SET thumb_path = ?1 WHERE id = ?2",
             params![thumb_path, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_asset_original_path(&self, id: &str, original_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE assets SET original_path = ?1 WHERE id = ?2",
+            params![original_path, id],
         )?;
         Ok(())
     }
@@ -1052,6 +1080,168 @@ impl Database {
             params![album_id, user_id],
         )?;
         Ok(n > 0)
+    }
+
+    pub fn rename_album(&self, album_id: &str, user_id: &str, name: &str) -> Result<Option<Album>> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE albums SET name = ?1 WHERE id = ?2 AND user_id = ?3",
+            params![name, album_id, user_id],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        drop(conn);
+        let albums = self.list_albums(user_id)?;
+        Ok(albums.into_iter().find(|a| a.id == album_id))
+    }
+
+    pub fn remove_assets_from_album(&self, album_id: &str, user_id: &str, asset_ids: &[String]) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let owns: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM albums WHERE id = ?1 AND user_id = ?2",
+            params![album_id, user_id],
+            |r| r.get(0),
+        )?;
+        if owns == 0 {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        for aid in asset_ids {
+            removed += conn.execute(
+                "DELETE FROM album_assets WHERE album_id = ?1 AND asset_id = ?2",
+                params![album_id, aid],
+            )?;
+        }
+        Ok(removed)
+    }
+
+    pub fn upsert_iphone_trusted(
+        &self,
+        udid: &str,
+        user_id: &str,
+        username: &str,
+        device_name: Option<&str>,
+        auto_sync: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO iphone_trusted_devices (udid, user_id, username, device_name, auto_sync, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(udid) DO UPDATE SET
+               user_id = excluded.user_id,
+               username = excluded.username,
+               device_name = COALESCE(excluded.device_name, iphone_trusted_devices.device_name),
+               auto_sync = excluded.auto_sync",
+            params![udid, user_id, username, device_name, if auto_sync { 1 } else { 0 }, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_iphone_trusted(
+        &self,
+        udid: &str,
+    ) -> Result<Option<(String, String, String, Option<String>, bool, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn.query_row(
+            "SELECT udid, user_id, username, device_name, auto_sync, last_sync_at
+             FROM iphone_trusted_devices WHERE udid = ?1",
+            params![udid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get(5)?,
+                ))
+            },
+        );
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn list_iphone_trusted(
+        &self,
+        user_id: Option<&str>,
+    ) -> Result<Vec<(String, String, String, Option<String>, bool, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if user_id.is_some() {
+            "SELECT udid, user_id, username, device_name, auto_sync, last_sync_at
+             FROM iphone_trusted_devices WHERE user_id = ?1 ORDER BY created_at DESC"
+        } else {
+            "SELECT udid, user_id, username, device_name, auto_sync, last_sync_at
+             FROM iphone_trusted_devices ORDER BY created_at DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, Option<String>, bool, Option<String>)> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get::<_, i64>(4)? != 0,
+                r.get(5)?,
+            ))
+        };
+        let mut out = Vec::new();
+        if let Some(uid) = user_id {
+            for r in stmt.query_map(params![uid], mapper)? {
+                out.push(r?);
+            }
+        } else {
+            for r in stmt.query_map([], mapper)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_iphone_trusted(&self, udid: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM iphone_trusted_devices WHERE udid = ?1", params![udid])?;
+        Ok(n > 0)
+    }
+
+    pub fn touch_iphone_last_sync(&self, udid: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE iphone_trusted_devices SET last_sync_at = ?1 WHERE udid = ?2",
+            params![now, udid],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_iphone_file_imported(&self, udid: &str, rel_path: &str, file_size: i64) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM iphone_imported_files WHERE udid = ?1 AND rel_path = ?2 AND file_size = ?3",
+            params![udid, rel_path, file_size],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    pub fn mark_iphone_file_imported(
+        &self,
+        udid: &str,
+        rel_path: &str,
+        file_size: i64,
+        user_id: &str,
+    ) {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO iphone_imported_files (udid, rel_path, file_size, user_id, imported_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![udid, rel_path, file_size, user_id, now],
+        );
     }
 
     /// rel_path -> (file_size, modified_at) for every indexed entry of one user.

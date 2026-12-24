@@ -71,7 +71,9 @@ pub fn extract_token_from_parts(parts: &Parts) -> Option<String> {
     }
 
     // 3. Cookie: immich_rs_session=<token> or immich_access_token=<token>
-    if let Some(cookie_val) = parts.headers.get(header::COOKIE) {
+    // Iterate ALL Cookie headers because HTTP/2 (RFC 9113 §8.2.3) allows browsers
+    // to split cookies across multiple `cookie:` header fields.
+    for cookie_val in parts.headers.get_all(header::COOKIE) {
         if let Ok(s) = cookie_val.to_str() {
             for part in s.split(';') {
                 let kv = part.trim();

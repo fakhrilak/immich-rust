@@ -4,17 +4,27 @@ mod db;
 mod drive;
 mod ftp;
 mod immich_compat;
+mod iphone;
 mod media;
+mod policy;
 mod routes;
+mod storage;
 mod webdav;
 
+use axum::{
+    extract::Host,
+    http::{header, StatusCode, Uri},
+    response::Redirect,
+    routing::any,
+    Router,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{interval, Duration};
-use tracing::info;
+use tracing::{error, info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, StorageMode};
 use crate::db::Database;
 
 #[derive(Clone)]
@@ -28,7 +38,7 @@ pub struct AppState {
 fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(4)
+        .max_blocking_threads(16)
         .enable_all()
         .build()?;
     rt.block_on(async_main())
@@ -43,10 +53,28 @@ async fn async_main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env();
+    info!(
+        "Loaded config from {} (storage_mode={}, tls_enabled={}, enforce_zilog_policies={})",
+        config.config_file.display(),
+        config.storage_mode.as_str(),
+        config.tls_enabled,
+        config.enforce_zilog_policies
+    );
+
+    if config.storage_mode == StorageMode::Nfs {
+        if let Err(e) = storage::ensure_nfs_mounted(&config) {
+            warn!("NFS mount check failed: {}", e);
+        }
+    }
+
     std::fs::create_dir_all(&config.data_dir)?;
     std::fs::create_dir_all(config.uploads_dir())?;
     std::fs::create_dir_all(config.thumbs_dir())?;
     std::fs::create_dir_all(&config.library_dir)?;
+    if config.is_s3a() {
+        std::fs::create_dir_all(config.s3_cache_dir())?;
+        std::fs::create_dir_all(config.s3_staging_dir())?;
+    }
 
     let db = Database::open(&config.db_path())?;
     let state = AppState {
@@ -64,24 +92,24 @@ async fn async_main() -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let _ = tokio::task::spawn_blocking(move || {
                 media::cleanup_orphan_uploads(&bf_db, &bf_cfg);
-                // Attach existing Photos/Videos hardlinks to DB rows once, so FTP/WebDAV
-                // listings can be served straight from SQLite.
-                if let Ok(users) = bf_db.list_users() {
-                    let mut linked = 0usize;
-                    for u in &users {
-                        linked += media::backfill_sorted_paths(&bf_db, &bf_cfg, u);
+                if !bf_cfg.is_s3a() {
+                    if let Ok(users) = bf_db.list_users() {
+                        let mut linked = 0usize;
+                        for u in &users {
+                            linked += media::backfill_sorted_paths(&bf_db, &bf_cfg, u);
+                        }
+                        if linked > 0 {
+                            info!("Updated {} Photos/Videos DB index links", linked);
+                        }
                     }
-                    if linked > 0 {
-                        info!("Updated {} Photos/Videos DB index links", linked);
-                    }
+                    media::backfill_missing_thumbnails(&bf_db, &bf_cfg);
                 }
-                media::backfill_missing_thumbnails(&bf_db, &bf_cfg);
             })
             .await;
         });
     }
 
-    // Background periodic folder auto-scanner
+    // Background periodic folder / S3A auto-scanner
     if config.scan_interval_secs > 0 {
         let bg_state = state.clone();
         tokio::spawn(async move {
@@ -103,15 +131,41 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     // Built-in lightweight Rust FTP server (port 21 by default, supports PASV/EPSV & REST resume)
-    {
+    if config.ftp_port > 0 {
         let ftp_state = state.clone();
         tokio::spawn(async move {
             ftp::run_ftp_server(ftp_state).await;
         });
     }
 
-    // Continuously process files dropped into ftp/<user>/ by FTP managers or Samba,
-    // using the same pipeline as an Immich mobile backup.
+    // Background USB watcher: auto-sync remembered iPhones when plugged in
+    {
+        let watch_state = state.clone();
+        tokio::spawn(async move {
+            iphone::run_usb_auto_sync_watcher(watch_state).await;
+        });
+    }
+
+    // Background per-user lightweight video proxy generator (720p H.264 +faststart)
+    if config.encoded_video_enabled && !config.is_s3a() {
+        let enc_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            loop {
+                let db = enc_state.db.clone();
+                let cfg = enc_state.config.clone();
+                let did = tokio::task::spawn_blocking(move || {
+                    media::encode_next_video_proxy(&db, &cfg)
+                })
+                .await
+                .unwrap_or(0);
+                let sleep_secs = if did > 0 { 5 } else { 60 };
+                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+            }
+        });
+    }
+
+    // Continuously process files dropped into ftp/<user>/ by FTP managers or Samba
     if config.ftp_scan_interval_secs > 0 {
         let bg_state = state.clone();
         tokio::spawn(async move {
@@ -140,9 +194,8 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
-    // Keep the Documents (WebDAV home) index in sync with the disk for files that were
-    // changed outside WebDAV (FTP, Samba, shell). WebDAV itself updates the index inline.
-    {
+    // Keep the Documents (WebDAV home) index in sync with the disk (local/nfs mode)
+    if !config.is_s3a() {
         let bg_state = state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(8)).await;
@@ -171,14 +224,67 @@ async fn async_main() -> anyhow::Result<()> {
 
     let app = routes::build_router(state);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
-    info!("immich-rs listening on http://{}", addr);
     info!("Data dir: {}", config.data_dir.display());
-    info!("Local auto-scan library dir: {}", config.library_dir.display());
+    info!("Storage mode: {} (library: {})", config.storage_mode.as_str(), config.library_dir_raw);
+    info!("Zilog-FS policies: {} (enforced={})", config.zilog_policies_path.display(), config.enforce_zilog_policies);
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Optional HTTP -> HTTPS redirect listener
+    if config.tls_enabled {
+        if let Some(redirect_port) = config.http_redirect_port {
+            let redirect_addr: SocketAddr = format!("{}:{}", config.host, redirect_port).parse()?;
+            let https_port = config.port;
+            tokio::spawn(async move {
+                let redirect_app = Router::new().fallback(any(move |Host(host): Host, uri: Uri| async move {
+                    let hostname = host.split(':').next().unwrap_or(&host);
+                    let location = if https_port == 443 {
+                        format!("https://{}{}", hostname, uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/"))
+                    } else {
+                        format!("https://{}:{}{}", hostname, https_port, uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/"))
+                    };
+                    (
+                        StatusCode::MOVED_PERMANENTLY,
+                        [(header::LOCATION, location)],
+                        Redirect::permanent("/"),
+                    )
+                }));
+                match tokio::net::TcpListener::bind(redirect_addr).await {
+                    Ok(listener) => {
+                        info!("HTTP->HTTPS redirect listening on http://{}", redirect_addr);
+                        let _ = axum::serve(listener, redirect_app).await;
+                    }
+                    Err(e) => {
+                        error!("Failed to bind HTTP redirect port {}: {}", redirect_addr, e);
+                    }
+                }
+            });
+        }
+
+        let (Some(cert_path), Some(key_path)) = (&config.tls_cert, &config.tls_key) else {
+            return Err(anyhow::anyhow!(
+                "tls_enabled=true requires tls_cert and tls_key"
+            ));
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_config =
+            axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await?;
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
+        });
+        info!("immich-rs listening on https://{}", addr);
+        axum_server::bind_rustls(addr, tls_config)
+            .handle(handle)
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        info!("immich-rs listening on http://{}", addr);
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
 
     Ok(())
 }

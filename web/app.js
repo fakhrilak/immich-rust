@@ -203,6 +203,7 @@ function switchView(view, pushUrl = true) {
   } else if (view === "sync") {
     loadStats();
     $("sync-user-label").textContent = state.user?.username || "-";
+    loadIphoneStatus();
   } else if (view === "albums") {
     loadAlbums();
   } else if (view === "blog") {
@@ -536,12 +537,30 @@ function renderAlbumPicker() {
   }
 }
 
-$("create-album-btn").addEventListener("click", async () => {
-  const name = $("new-album-name").value.trim();
-  if (!name) return;
-  await api("/api/web/albums", { method: "POST", body: JSON.stringify({ name }) });
-  $("new-album-name").value = "";
-  loadAlbums();
+async function createAlbumFromUi() {
+  const input = $("new-album-name");
+  const name = input.value.trim();
+  if (!name) {
+    showToast("Masukkan nama album dulu");
+    input.focus();
+    return;
+  }
+  try {
+    await api("/api/web/albums", { method: "POST", body: JSON.stringify({ name }) });
+    input.value = "";
+    showToast(`Album "${name}" berhasil dibuat`);
+    await loadAlbums();
+  } catch (err) {
+    showToast("Gagal membuat album: " + err.message);
+  }
+}
+
+$("create-album-btn").addEventListener("click", createAlbumFromUi);
+$("new-album-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    createAlbumFromUi();
+  }
 });
 
 $("album-back-btn").addEventListener("click", () => {
@@ -601,13 +620,26 @@ function openLightbox(idx) {
   $("lb-fav-icon").style.color = a.is_favorite ? "#ff5c77" : "";
   $("lb-download").href = `/api/assets/${a.id}/original`;
   $("lb-download").download = a.filename;
+  const dlLabel = $("lb-download-label");
+  if (dlLabel) dlLabel.textContent = a.media_type === "video" ? "Ori" : "Save";
+  const dlProxy = $("lb-download-proxy");
+  if (dlProxy) {
+    if (a.media_type === "video") {
+      const baseName = a.filename.replace(/\.[^.]+$/, "") + "-proxy.mp4";
+      dlProxy.href = `/api/assets/${a.id}/video/playback`;
+      dlProxy.download = baseName;
+      dlProxy.classList.remove("hidden");
+    } else {
+      dlProxy.classList.add("hidden");
+    }
+  }
   $("lb-album-select").value = "";
 
   const media = $("lb-media");
   media.innerHTML = "";
   if (a.media_type === "video") {
     const v = document.createElement("video");
-    v.src = `/api/assets/${a.id}/original`;
+    v.src = `/api/assets/${a.id}/video/playback`;
     v.poster = `/api/assets/${a.id}/thumb`;
     v.controls = true;
     v.playsInline = true;
@@ -624,6 +656,12 @@ function openLightbox(idx) {
     const img = document.createElement("img");
     img.src = `/api/assets/${a.id}/original`;
     img.alt = a.filename;
+    img.onerror = () => {
+      if (img.dataset.fallbackDone) return;
+      img.dataset.fallbackDone = "1";
+      // Chrome/Firefox/Edge cannot render raw .HEIC inline; fall back to the JPEG thumbnail.
+      img.src = `/api/assets/${a.id}/thumb`;
+    };
     media.appendChild(img);
   }
 
@@ -1324,6 +1362,275 @@ async function loadBlogPosts() {
 
 $("blog-open-url-btn")?.addEventListener("click", () => {
   openBlogById($("blog-url-lookup").value);
+});
+
+// ============================================================================
+// iPhone USB Direct Import UI (in /sync view)
+// ============================================================================
+let iphonePollTimer = null;
+let iphoneActiveJobId = null;
+let iphonePendingUdid = null;
+
+function setupIphoneUserBadge() {
+  const badge = $("iphone-target-user-badge");
+  const ftpUser = $("iphone-ftp-user");
+  const currentName = state.user?.username || "-";
+  if (ftpUser) ftpUser.textContent = currentName;
+  if (badge) badge.textContent = currentName;
+}
+
+function openIphoneConfirmModal(udid, deviceName) {
+  iphonePendingUdid = udid;
+  const currentName = state.user?.username || "-";
+  const modal = $("iphone-confirm-modal");
+  if (!modal) return;
+  $("iphone-modal-user").textContent = currentName;
+  $("iphone-modal-path").textContent = `ftp/${currentName}/`;
+  $("iphone-modal-device").textContent = `Device: ${deviceName || "iPhone"} (${udid})`;
+  $("iphone-modal-confirm").textContent = `Ya, Sync ke ${currentName}`;
+  modal.classList.remove("hidden");
+}
+
+function closeIphoneConfirmModal() {
+  iphonePendingUdid = null;
+  $("iphone-confirm-modal")?.classList.add("hidden");
+}
+
+$("iphone-modal-cancel")?.addEventListener("click", closeIphoneConfirmModal);
+$("iphone-confirm-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("iphone-confirm-modal")) closeIphoneConfirmModal();
+});
+$("iphone-modal-confirm")?.addEventListener("click", async () => {
+  const udid = iphonePendingUdid;
+  const currentName = state.user?.username || "-";
+  closeIphoneConfirmModal();
+  if (!udid) return;
+  try {
+    const job = await api("/api/iphone/import", {
+      method: "POST",
+      body: JSON.stringify({ udid }),
+    });
+    showToast(`Sync iPhone dimulai ke user ${currentName} (${job.job_id})`);
+    renderIphoneJob(job);
+  } catch (e) {
+    showToast("Start sync gagal: " + e.message);
+  }
+});
+
+function renderIphoneJob(job) {
+  const box = $("iphone-job-box");
+  if (!box || !job) return;
+  box.classList.remove("hidden");
+  const total = job.total_files || 0;
+  const done = (job.copied || 0) + (job.skipped || 0) + (job.errors || 0);
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (job.state === "done" ? 100 : 0);
+  $("iphone-job-pct").textContent = `${pct}%`;
+  $("iphone-job-bar").style.width = `${pct}%`;
+  $("iphone-job-label").textContent =
+    job.state === "running"
+      ? `Importing ke ${job.username}...${job.current_file ? ` (${job.current_file})` : ""}`
+      : `Import ${job.state.toUpperCase()} — user: ${job.username}`;
+  $("iphone-job-detail").textContent =
+    `Total: ${total} · Copied: ${job.copied} · Processed: ${job.processed} · Skipped: ${job.skipped} · Errors: ${job.errors}` +
+    (job.error ? ` · ${job.error}` : "");
+  const cancelBtn = $("iphone-cancel-btn");
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", job.state !== "running");
+
+  if (job.state === "running") {
+    iphoneActiveJobId = job.job_id;
+    if (!iphonePollTimer) {
+      iphonePollTimer = setInterval(pollIphoneJob, 1500);
+    }
+  } else {
+    iphoneActiveJobId = null;
+    if (iphonePollTimer) {
+      clearInterval(iphonePollTimer);
+      iphonePollTimer = null;
+    }
+    if (job.state === "done") {
+      loadStats();
+      playBrowserSyncChime();
+    }
+  }
+}
+
+function playBrowserSyncChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = [
+      { f: 880, t: 0, d: 0.18 },
+      { f: 1174.7, t: 0.18, d: 0.22 },
+      { f: 1568, t: 0.38, d: 0.35 },
+    ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(n.f, ctx.currentTime + n.t);
+      gain.gain.setValueAtTime(0.001, ctx.currentTime + n.t);
+      gain.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + n.t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + n.t + n.d);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + n.t);
+      osc.stop(ctx.currentTime + n.t + n.d);
+    }
+  } catch {}
+}
+
+async function pollIphoneJob() {
+  if (!iphoneActiveJobId) return;
+  try {
+    const job = await api(`/api/iphone/jobs/${encodeURIComponent(iphoneActiveJobId)}`);
+    renderIphoneJob(job);
+  } catch {
+    if (iphonePollTimer) {
+      clearInterval(iphonePollTimer);
+      iphonePollTimer = null;
+    }
+  }
+}
+
+async function loadIphoneStatus() {
+  const box = $("iphone-devices-box");
+  if (!box) return;
+  setupIphoneUserBadge();
+  try {
+    const data = await api("/api/iphone/status");
+    const devices = data.devices || [];
+    if (devices.length === 0) {
+      box.innerHTML = `<span class="muted">Belum ada iPhone terdeteksi. Colok iPhone via USB lalu klik <strong>Refresh</strong>.</span>`;
+    } else {
+      box.innerHTML = devices
+        .map((d) => {
+          const title = escapeHtml(d.name || "iPhone");
+          const meta = [d.product_type, d.ios_version ? `iOS ${d.ios_version}` : null, d.udid].filter(Boolean).map(escapeHtml).join(" · ");
+          const statusBadge = d.paired
+            ? `<span style="color:#4ade80;font-weight:600;">Trusted</span>`
+            : `<span style="color:#fbbf24;font-weight:600;">Belum Trusted</span>`;
+          const pairBtn = d.paired
+            ? ""
+            : `<button class="btn-secondary small" type="button" data-iphone-pair="${escapeHtml(d.udid)}">Trust / Pair</button>`;
+          const importBtn = d.paired
+            ? `<button class="btn-primary small" type="button" data-iphone-import="${escapeHtml(d.udid)}" data-iphone-name="${escapeHtml(d.name || "iPhone")}">Sync Semua</button>`
+            : "";
+          const rememberBtn = d.paired
+            ? d.remembered_by_me
+              ? `<button class="btn-ghost small" type="button" data-iphone-forget="${escapeHtml(d.udid)}" style="color:#4ade80;border-color:rgba(74,222,128,0.35);">Auto-Sync ✓ (Lupakan)</button>`
+              : `<button class="btn-secondary small" type="button" data-iphone-remember="${escapeHtml(d.udid)}" data-iphone-name="${escapeHtml(d.name || "iPhone")}">Remember iPhone</button>`
+            : "";
+          return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:10px;margin-top:6px;">
+            <div>
+              <div style="color:#fff;font-weight:600;">${title} · ${statusBadge}${d.remembered_username ? ` · <span style="color:#93c5fd;font-size:0.78rem;">Auto-sync: ${escapeHtml(d.remembered_username)}</span>` : ""}</div>
+              <div class="muted" style="font-size:0.78rem;">${meta}</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">${pairBtn}${rememberBtn}${importBtn}</div>
+          </div>`;
+        })
+        .join("");
+
+      box.querySelectorAll("[data-iphone-remember]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const udid = btn.getAttribute("data-iphone-remember");
+          const device_name = btn.getAttribute("data-iphone-name") || "iPhone";
+          try {
+            await api("/api/iphone/remember", {
+              method: "POST",
+              body: JSON.stringify({ udid, device_name, auto_sync: true }),
+            });
+            showToast(`iPhone disimpan untuk auto-sync user ${state.user?.username}!`);
+            loadIphoneStatus();
+          } catch (e) {
+            showToast("Gagal remember iPhone: " + e.message);
+          }
+        });
+      });
+
+      box.querySelectorAll("[data-iphone-forget]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const udid = btn.getAttribute("data-iphone-forget");
+          try {
+            await api(`/api/iphone/remember/${encodeURIComponent(udid)}`, { method: "DELETE" });
+            showToast("Auto-sync iPhone dinonaktifkan.");
+            loadIphoneStatus();
+          } catch (e) {
+            showToast("Gagal melupakan iPhone: " + e.message);
+          }
+        });
+      });
+
+      box.querySelectorAll("[data-iphone-pair]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const udid = btn.getAttribute("data-iphone-pair");
+          showToast("Tekan 'Trust' di layar iPhone...");
+          try {
+            const res = await api("/api/iphone/pair", {
+              method: "POST",
+              body: JSON.stringify({ udid }),
+            });
+            showToast(res.success ? "iPhone berhasil di-trust!" : `Pair: ${res.message}`);
+            loadIphoneStatus();
+          } catch (e) {
+            showToast("Pair gagal: " + e.message);
+          }
+        });
+      });
+
+      box.querySelectorAll("[data-iphone-import]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const udid = btn.getAttribute("data-iphone-import");
+          const name = btn.getAttribute("data-iphone-name") || "iPhone";
+          openIphoneConfirmModal(udid, name);
+        });
+      });
+    }
+
+    const remBox = $("iphone-remembered-box");
+    const remembered = data.remembered || [];
+    if (remBox) {
+      if (remembered.length === 0) {
+        remBox.classList.add("hidden");
+        remBox.innerHTML = "";
+      } else {
+        remBox.classList.remove("hidden");
+        remBox.innerHTML =
+          `<div class="muted" style="font-size:0.76rem;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:6px;">iPhone Tersimpan (Auto-Sync saat dicolok)</div>` +
+          remembered
+            .map((r) => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:0.8rem;padding:4px 0;">
+              <span><strong style="color:#fff;">${escapeHtml(r.device_name || "iPhone")}</strong> <span class="muted">(${escapeHtml(r.udid)}) → user <strong>${escapeHtml(r.username)}</strong>${r.last_sync_at ? ` · terakhir sync ${escapeHtml(r.last_sync_at.slice(0,16).replace("T"," "))}` : ""}</span></span>
+              <button class="btn-ghost small" type="button" data-iphone-forget="${escapeHtml(r.udid)}">Lupakan</button>
+            </div>`)
+            .join("");
+        remBox.querySelectorAll("[data-iphone-forget]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const udid = btn.getAttribute("data-iphone-forget");
+            await api(`/api/iphone/remember/${encodeURIComponent(udid)}`, { method: "DELETE" });
+            showToast("Auto-sync iPhone dinonaktifkan.");
+            loadIphoneStatus();
+          });
+        });
+      }
+    }
+
+    const jobs = data.jobs || [];
+    const running = jobs.find((j) => j.state === "running") || jobs[jobs.length - 1];
+    if (running) renderIphoneJob(running);
+  } catch (e) {
+    box.innerHTML = `<span style="color:#ff6b78;">Gagal cek status iPhone: ${escapeHtml(e.message)}</span>`;
+  }
+}
+
+$("iphone-refresh-btn")?.addEventListener("click", loadIphoneStatus);
+$("iphone-cancel-btn")?.addEventListener("click", async () => {
+  if (!iphoneActiveJobId) return;
+  try {
+    await api(`/api/iphone/jobs/${encodeURIComponent(iphoneActiveJobId)}/cancel`, { method: "POST" });
+    showToast("Membatalkan import iPhone...");
+  } catch (e) {
+    showToast("Cancel gagal: " + e.message);
+  }
 });
 
 init();
