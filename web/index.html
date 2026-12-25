@@ -497,6 +497,24 @@
                     </div>
                   </div>
 
+                  <div class="console-divider">
+                    <div class="console-section-label">Streaming &amp; Playback Tuning <span class="muted" style="font-weight:400;text-transform:none;">(live — tanpa rebuild / restart)</span></div>
+                    <div class="console-grid">
+                      <label class="console-field">
+                        <span>Video Buffer (KB, 4–4096)</span>
+                        <input id="sc-video-buf-kb" type="number" min="4" max="4096" step="1" placeholder="512" />
+                      </label>
+                      <label class="console-field">
+                        <span>Thumbnail Buffer (KB, 4–1024)</span>
+                        <input id="sc-thumb-buf-kb" type="number" min="4" max="1024" step="1" placeholder="64" />
+                      </label>
+                      <label class="console-field">
+                        <span>Cache Max-Age (detik, 0 = no-store)</span>
+                        <input id="sc-cache-max-age" type="number" min="0" max="2592000" step="1" placeholder="86400" />
+                      </label>
+                    </div>
+                  </div>
+
                   <div class="console-actions">
                     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
                       <button id="sc-test-btn" type="button" class="btn-ghost" style="border:1px solid rgba(255,255,255,0.14);padding:10px 16px;">Test Connection</button>
@@ -508,7 +526,7 @@
               </div>
             </div>
 
-            <!-- Apache Ranger-style RBAC Panel (RBAC: system:rbac) -->
+            <!-- RBAC Panel (RBAC: system:rbac) -->
             <div id="rbac-admin-panel" class="hidden" style="margin-top:18px;">
               <div class="console-card ranger-accent">
                 <div class="console-head">
@@ -517,7 +535,7 @@
                       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
                     </div>
                     <div>
-                      <div class="console-title">Apache Ranger RBAC</div>
+                      <div class="console-title">RBAC</div>
                       <p class="console-sub"><strong>DENY</strong> selalu mengalahkan <strong>ALLOW</strong> · <strong>Default-Deny</strong> bila tidak ada policy Allow.</p>
                     </div>
                   </div>
@@ -581,7 +599,7 @@
                       <button type="submit" class="btn-gradient">Evaluate</button>
                     </div>
                   </form>
-                  <div id="rbac-sim-result" class="muted" style="font-size:0.86rem;">Masukkan username &amp; resource untuk menguji keputusan policy Ranger.</div>
+                  <div id="rbac-sim-result" class="muted" style="font-size:0.86rem;">Masukkan username &amp; resource untuk menguji keputusan policy RBAC.</div>
                 </div>
 
                 <!-- Tab: Audit Log -->

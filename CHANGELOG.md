@@ -3,6 +3,23 @@
 Semua perubahan penting pada `immich-rs` dicatat di file ini.
 Format mengacu pada [Semantic Versioning](https://semver.org/): setiap kali selesai build/perubahan fitur, naikkan versi minor/patch di `Cargo.toml` dan catat ringkasannya di sini.
 
+## [0.3.25] - 2026-12-25
+### Performance / UI
+- **Prefetch video 1 MiB di Lightbox (`web/app.js`)**: saat membuka item di lightbox, browser otomatis mem-prefetch **1 MiB pertama** (`Range: bytes=0-1048575`, prioritas rendah) dari video **berikutnya & sebelumnya** ke cache browser (tidak menyentuh gambar).
+- **Script lossless remux `faststart` (`scripts/remux_faststart.sh`)**: memindahkan `moov` atom ke awal file MP4/MOV/M4V memakai `ffmpeg -c copy -movflags +faststart` tanpa re-encode (kualitas & warna 100% asli, mendukung `--dry-run` dan `--limit`).
+- **UI**: mengganti judul panel `Apache Ranger RBAC` menjadi **`RBAC`** di [index.html](file:///root/immich-rust/web/index.html).
+
+## [0.3.24] - 2026-12-25
+### Fixed
+- **Validasi HTML input `Streaming & Playback Tuning` (`web/index.html`)**: mengubah `step="64"` / `step="16"` / `step="60"` menjadi `step="1"` agar browser menerima angka seperti `512`, `1024`, `2048`, `64`, dan `86400` (sebelumnya `min="4" step="64"` hanya menerima `4, 68, ..., 1028`).
+
+## [0.3.23] - 2026-12-25
+### Performance / Configurability
+- **Buffer streaming & cache kini bisa diatur lewat config & UI tanpa rebuild/restart (`src/config.rs`, `src/routes.rs`, `web/index.html`, `web/app.js`)**:
+  - Menambahkan parameter `video_stream_buffer_kb` (default **`512`** KiB, rentang `4..=4096`), `thumb_stream_buffer_kb` (default **`64`** KiB, rentang `4..=1024`), dan `stream_cache_max_age_secs` (default **`86400`** detik, `0` = `no-store`) di `config.conf`, env, SQLite `app_settings`, dan API `/api/system/storage`.
+  - `serve_original()`, `serve_local_file_with_range()`, dan `serve_thumbnail()` membaca langsung dari `state.runtime_config`, jadi perubahan dari UI **System → Storage & Connection → Streaming & Playback Tuning** langsung aktif seketika tanpa restart.
+  - Menambahkan `Cache-Control` pada seluruh respons `206 Partial Content` (lokal/NFS, proxy video, dan S3A).
+
 ## [0.3.22] - 2026-12-25
 ### Changed (UI/UX)
 - **Redesign panel Storage & Connection dan Apache Ranger RBAC (`web/styles.css`, `web/index.html`, `web/app.js`)**:

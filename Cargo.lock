@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "immich-rs"
-version = "0.3.22"
+version = "0.3.25"
 dependencies = [
  "anyhow",
  "argon2",

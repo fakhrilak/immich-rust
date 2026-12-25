@@ -783,10 +783,15 @@ pub async fn serve_thumb(
         }
     };
 
+    let thumb_buf = state
+        .runtime_config
+        .read()
+        .map(|c| c.thumb_stream_buffer_kb.clamp(4, 1024) * 1024)
+        .unwrap_or(64 * 1024);
     let file = File::open(&path)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "Thumbnail missing"))?;
-    let stream = ReaderStream::new(file);
+    let stream = ReaderStream::with_capacity(file, thumb_buf);
     let body = Body::from_stream(stream);
 
     Ok(Response::builder()
@@ -851,6 +856,22 @@ pub async fn serve_original(
         || is_legacy_nfs_in_s3a
         || !std::path::Path::new(&asset.original_path).exists();
 
+    let (video_buf, cache_max_age) = state
+        .runtime_config
+        .read()
+        .map(|c| {
+            (
+                c.video_stream_buffer_kb.clamp(4, 4096) * 1024,
+                c.stream_cache_max_age_secs.min(2_592_000),
+            )
+        })
+        .unwrap_or((512 * 1024, 86400));
+    let cache_header = if cache_max_age == 0 {
+        "no-store".to_string()
+    } else {
+        format!("private, max-age={cache_max_age}")
+    };
+
     if is_remote {
         let cfg = state.config.clone();
         let u = user.clone();
@@ -869,6 +890,7 @@ pub async fn serve_original(
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::CONTENT_LENGTH, len.to_string())
                     .header(header::CONTENT_RANGE, content_range)
+                    .header(header::CACHE_CONTROL, &cache_header)
                     .body(Body::from(bytes))
                     .unwrap());
             }
@@ -879,7 +901,7 @@ pub async fn serve_original(
                     .header(header::CONTENT_TYPE, content_type)
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::CONTENT_LENGTH, len.to_string())
-                    .header(header::CACHE_CONTROL, "private, max-age=86400")
+                    .header(header::CACHE_CONTROL, &cache_header)
                     .body(Body::from(bytes))
                     .unwrap());
             }
@@ -917,7 +939,7 @@ pub async fn serve_original(
                     .await
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Seek error"))?;
                 let limited = file.take(len);
-                let stream = ReaderStream::new(limited);
+                let stream = ReaderStream::with_capacity(limited, video_buf);
                 return Ok(Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, content_type)
@@ -927,19 +949,20 @@ pub async fn serve_original(
                         header::CONTENT_RANGE,
                         format!("bytes {}-{}/{}", start, end, total_size),
                     )
+                    .header(header::CACHE_CONTROL, &cache_header)
                     .body(Body::from_stream(stream))
                     .unwrap());
             }
         }
     }
 
-    let stream = ReaderStream::new(file);
+    let stream = ReaderStream::with_capacity(file, video_buf);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, total_size.to_string())
-        .header(header::CACHE_CONTROL, "private, max-age=86400")
+        .header(header::CACHE_CONTROL, &cache_header)
         .body(Body::from_stream(stream))
         .unwrap())
 }
@@ -977,7 +1000,24 @@ pub async fn serve_video_playback(
         &asset.id,
     );
     if proxy_path.exists() {
-        return serve_local_file_with_range(&proxy_path, "video/mp4", &headers).await;
+        let (video_buf, cache_max_age) = state
+            .runtime_config
+            .read()
+            .map(|c| {
+                (
+                    c.video_stream_buffer_kb.clamp(4, 4096) * 1024,
+                    c.stream_cache_max_age_secs.min(2_592_000),
+                )
+            })
+            .unwrap_or((512 * 1024, 86400));
+        return serve_local_file_with_range(
+            &proxy_path,
+            "video/mp4",
+            &headers,
+            video_buf,
+            cache_max_age,
+        )
+        .await;
     }
 
     if !state.config.video_transcode_enabled {
@@ -1058,7 +1098,14 @@ async fn serve_local_file_with_range(
     path: &std::path::Path,
     content_type: &str,
     headers: &HeaderMap,
+    buf_bytes: usize,
+    cache_max_age: u64,
 ) -> Result<Response, (StatusCode, &'static str)> {
+    let cache_header = if cache_max_age == 0 {
+        "no-store".to_string()
+    } else {
+        format!("private, max-age={cache_max_age}")
+    };
     let mut file = File::open(path)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "File missing on disk"))?;
@@ -1082,7 +1129,7 @@ async fn serve_local_file_with_range(
                 file.seek(std::io::SeekFrom::Start(start))
                     .await
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Seek error"))?;
-                let stream = ReaderStream::with_capacity(file.take(len), 256 * 1024);
+                let stream = ReaderStream::with_capacity(file.take(len), buf_bytes);
                 return Ok(Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, content_type)
@@ -1092,19 +1139,20 @@ async fn serve_local_file_with_range(
                         header::CONTENT_RANGE,
                         format!("bytes {}-{}/{}", start, end, total_size),
                     )
+                    .header(header::CACHE_CONTROL, &cache_header)
                     .body(Body::from_stream(stream))
                     .unwrap());
             }
         }
     }
 
-    let stream = ReaderStream::with_capacity(file, 256 * 1024);
+    let stream = ReaderStream::with_capacity(file, buf_bytes);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, total_size.to_string())
-        .header(header::CACHE_CONTROL, "private, max-age=86400")
+        .header(header::CACHE_CONTROL, &cache_header)
         .body(Body::from_stream(stream))
         .unwrap())
 }
@@ -2720,6 +2768,9 @@ fn storage_config_json(state: &AppState, cfg: &crate::config::Config) -> serde_j
         "encoded_video_dir": cfg.encoded_video_dir_raw,
         "enforce_zilog_policies": cfg.enforce_zilog_policies,
         "zilog_policies_path": cfg.zilog_policies_path.to_string_lossy(),
+        "video_stream_buffer_kb": cfg.video_stream_buffer_kb,
+        "thumb_stream_buffer_kb": cfg.thumb_stream_buffer_kb,
+        "stream_cache_max_age_secs": cfg.stream_cache_max_age_secs,
     })
 }
 
@@ -2742,6 +2793,9 @@ struct StorageConfigReq {
     encoded_video_dir: Option<String>,
     enforce_zilog_policies: Option<bool>,
     zilog_policies_path: Option<String>,
+    video_stream_buffer_kb: Option<usize>,
+    thumb_stream_buffer_kb: Option<usize>,
+    stream_cache_max_age_secs: Option<u64>,
 }
 
 fn build_candidate_config(base: &crate::config::Config, req: &StorageConfigReq) -> crate::config::Config {
@@ -2771,6 +2825,9 @@ fn build_candidate_config(base: &crate::config::Config, req: &StorageConfigReq) 
         map.insert("enforce_zilog_policies".into(), if v { "true" } else { "false" }.into());
     }
     if let Some(ref v) = req.zilog_policies_path { map.insert("zilog_policies_path".into(), v.clone()); }
+    if let Some(v) = req.video_stream_buffer_kb { map.insert("video_stream_buffer_kb".into(), v.to_string()); }
+    if let Some(v) = req.thumb_stream_buffer_kb { map.insert("thumb_stream_buffer_kb".into(), v.to_string()); }
+    if let Some(v) = req.stream_cache_max_age_secs { map.insert("stream_cache_max_age_secs".into(), v.to_string()); }
     let mut cfg = base.clone();
     cfg.apply_settings_map(&map);
     cfg
@@ -2851,6 +2908,18 @@ async fn system_save_storage(
     let _ = state.db.set_setting(
         "zilog_policies_path",
         &next_cfg.zilog_policies_path.to_string_lossy(),
+    );
+    let _ = state.db.set_setting(
+        "video_stream_buffer_kb",
+        &next_cfg.video_stream_buffer_kb.to_string(),
+    );
+    let _ = state.db.set_setting(
+        "thumb_stream_buffer_kb",
+        &next_cfg.thumb_stream_buffer_kb.to_string(),
+    );
+    let _ = state.db.set_setting(
+        "stream_cache_max_age_secs",
+        &next_cfg.stream_cache_max_age_secs.to_string(),
     );
     let _ = state.db.set_setting("storage_configured", "true");
 

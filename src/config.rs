@@ -74,6 +74,10 @@ pub struct Config {
     pub encoded_video_height: u32,
     pub encoded_video_crf: u8,
     pub encoded_video_preset: String,
+    // Runtime-configurable streaming buffers & cache (editable from UI without rebuild/restart)
+    pub video_stream_buffer_kb: usize,
+    pub thumb_stream_buffer_kb: usize,
+    pub stream_cache_max_age_secs: u64,
     // Server intervals & limits
     pub scan_interval_secs: u64,
     pub max_upload_mb: usize,
@@ -281,6 +285,31 @@ impl Config {
         let encoded_video_preset = get_str(&fm, "IMMICH_RS_ENCODED_VIDEO_PRESET", "encoded_video_preset")
             .unwrap_or_else(|| "veryfast".to_string());
 
+        let video_stream_buffer_kb = get_str(
+            &fm,
+            "IMMICH_RS_VIDEO_STREAM_BUFFER_KB",
+            "video_stream_buffer_kb",
+        )
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(512)
+        .clamp(4, 4096);
+        let thumb_stream_buffer_kb = get_str(
+            &fm,
+            "IMMICH_RS_THUMB_STREAM_BUFFER_KB",
+            "thumb_stream_buffer_kb",
+        )
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(64)
+        .clamp(4, 1024);
+        let stream_cache_max_age_secs = get_str(
+            &fm,
+            "IMMICH_RS_STREAM_CACHE_MAX_AGE_SECS",
+            "stream_cache_max_age_secs",
+        )
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(86400)
+        .min(2_592_000);
+
         let scan_interval_secs = get_str(&fm, "IMMICH_RS_SCAN_INTERVAL", "scan_interval_secs")
             .and_then(|v| v.parse().ok())
             .unwrap_or(300);
@@ -332,6 +361,9 @@ impl Config {
             encoded_video_height,
             encoded_video_crf,
             encoded_video_preset,
+            video_stream_buffer_kb,
+            thumb_stream_buffer_kb,
+            stream_cache_max_age_secs,
             scan_interval_secs,
             max_upload_mb,
             ftp_port,
@@ -419,6 +451,21 @@ impl Config {
                 v.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             );
+        }
+        if let Some(v) = map.get("video_stream_buffer_kb") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.video_stream_buffer_kb = n.clamp(4, 4096);
+            }
+        }
+        if let Some(v) = map.get("thumb_stream_buffer_kb") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.thumb_stream_buffer_kb = n.clamp(4, 1024);
+            }
+        }
+        if let Some(v) = map.get("stream_cache_max_age_secs") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                self.stream_cache_max_age_secs = n.min(2_592_000);
+            }
         }
         if let Some(v) = map.get("enforce_zilog_policies") {
             self.enforce_zilog_policies = matches!(

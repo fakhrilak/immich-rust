@@ -697,6 +697,31 @@ function openLightbox(idx) {
     a.source === "scan" ? "Local Library" : "Uploaded",
   ].filter(Boolean);
   $("lb-meta").textContent = parts.join("  ·  ");
+  prefetchAdjacentVideos(idx);
+}
+
+const prefetchedVideoIds = new Set();
+function prefetchAdjacentVideos(idx) {
+  const token = localStorage.getItem("immich_rs_token") || "";
+  const headers = { Range: "bytes=0-1048575" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  [idx + 1, idx - 1].forEach((n) => {
+    const item = state.assets[n];
+    if (!item || item.media_type !== "video") return;
+    if (prefetchedVideoIds.has(item.id)) return;
+    if (prefetchedVideoIds.size > 64) prefetchedVideoIds.clear();
+    prefetchedVideoIds.add(item.id);
+    // Warm the first 1 MiB into browser cache (matches Cache-Control from server).
+    fetch(`/api/assets/${item.id}/video/playback`, {
+      method: "GET",
+      headers,
+      credentials: "same-origin",
+      priority: "low",
+    })
+      .then((res) => res.arrayBuffer())
+      .catch(() => prefetchedVideoIds.delete(item.id));
+  });
 }
 
 function closeLightbox() {
@@ -1682,7 +1707,7 @@ $("iphone-cancel-btn")?.addEventListener("click", async () => {
 });
 
 // =====================================================================
-// Storage & Connection Config + Apache Ranger RBAC UI
+// Storage & Connection Config + RBAC UI
 // =====================================================================
 
 function hasRbacPerm(permsMap, resource, perm) {
@@ -1722,6 +1747,9 @@ function collectStorageForm() {
     s3_access_key: $("sc-s3-ak")?.value?.trim() || "",
     s3_secret_key: $("sc-s3-sk")?.value || "",
     s3_force_path_style: Boolean($("sc-s3-pathstyle")?.checked),
+    video_stream_buffer_kb: $("sc-video-buf-kb")?.value ? parseInt($("sc-video-buf-kb").value, 10) : undefined,
+    thumb_stream_buffer_kb: $("sc-thumb-buf-kb")?.value ? parseInt($("sc-thumb-buf-kb").value, 10) : undefined,
+    stream_cache_max_age_secs: $("sc-cache-max-age")?.value !== "" ? parseInt($("sc-cache-max-age").value, 10) : undefined,
   };
 }
 
@@ -1747,6 +1775,9 @@ async function loadStorageConfig() {
     $("sc-s3-sk").value = "";
     $("sc-s3-sk-hint").textContent = c.s3_secret_key_set ? "(tersimpan)" : "";
     $("sc-s3-pathstyle").checked = c.s3_force_path_style !== false;
+    if ($("sc-video-buf-kb")) $("sc-video-buf-kb").value = c.video_stream_buffer_kb ?? 512;
+    if ($("sc-thumb-buf-kb")) $("sc-thumb-buf-kb").value = c.thumb_stream_buffer_kb ?? 64;
+    if ($("sc-cache-max-age")) $("sc-cache-max-age").value = c.stream_cache_max_age_secs ?? 86400;
     toggleStorageModeFields();
   } catch {
     panel.classList.add("hidden");
