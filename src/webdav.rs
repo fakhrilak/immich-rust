@@ -718,7 +718,11 @@ async fn handle_put(
     // Immediately organize into private per-user dated Immich storage & index
     if in_docs {
         let (db, uid, d, t) = (state.db.clone(), user.id.clone(), docs.to_path_buf(), target.to_path_buf());
-        let _ = tokio::task::spawn_blocking(move || drive::index_path(&db, &uid, &d, &t)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            drive::index_path(&db, &uid, &d, &t);
+            crate::routes::index_note_file(&db, &uid, &d, &t);
+        })
+        .await;
     } else if !filename.starts_with('.') && total > 0 && classify_media(target).is_some() {
         let db = state.db.clone();
         let db2 = state.db.clone();
@@ -818,6 +822,7 @@ async fn handle_delete(
         Ok(_) => {
             if let Some(rel) = target.starts_with(docs).then(|| drive::rel_of(docs, target)).flatten() {
                 let _ = state.db.drive_remove(&user.id, &rel);
+                let _ = state.db.note_index_remove(&user.id, &rel);
             }
             if let Some(e) = entry {
                 // Remove from DB-backed listings once the hardlink inside Photos/Videos is gone.
@@ -876,11 +881,16 @@ async fn handle_move_copy(
             if is_move && src.starts_with(docs) {
                 if let Some(rel) = drive::rel_of(docs, src) {
                     let _ = state.db.drive_remove(&user.id, &rel);
+                    let _ = state.db.note_index_remove(&user.id, &rel);
                 }
             }
             if dest.starts_with(docs) {
                 let (db, uid, d, t) = (state.db.clone(), user.id.clone(), docs.to_path_buf(), dest.clone());
-                let _ = tokio::task::spawn_blocking(move || drive::index_subtree(&db, &uid, &d, &t)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    drive::index_subtree(&db, &uid, &d, &t);
+                    crate::routes::index_note_file(&db, &uid, &d, &t);
+                })
+                .await;
             }
             if let Some(e) = src_entry {
                 // Keep DB-backed listings in sync when a file is renamed/moved inside Photos/Videos.

@@ -281,7 +281,11 @@ async fn immich_serve_thumbnail(
     Query(q): Query<ThumbQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, (StatusCode, &'static str)> {
-    let want_full = matches!(q.size.as_deref(), Some("preview") | Some("fullsize"));
+    // Only serve the raw original when `size=fullsize` is explicitly requested.
+    // For `size=preview` (used by Immich mobile when viewing/swiping photos), serve the
+    // generated JPEG preview (`serve_thumb`) so mobile apps never fail decoding raw HEIC
+    // or stall downloading multi-MB originals — matching what the web browser displays.
+    let want_full = matches!(q.size.as_deref(), Some("fullsize"));
     if want_full {
         if let Ok(Some(asset)) = state.db.get_asset(&id, &user.id) {
             if asset.media_type == "image" {

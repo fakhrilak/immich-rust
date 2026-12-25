@@ -102,6 +102,97 @@ pub fn is_mount_point(path: &Path) -> bool {
     })
 }
 
+/// Tests connectivity & writability of the configured storage backend (Local, NFS, or S3A).
+pub fn test_storage_connection(config: &Config) -> Result<String> {
+    match config.storage_mode {
+        StorageMode::Local => {
+            let dir = config.uploads_dir();
+            fs::create_dir_all(&dir)?;
+            let probe = dir.join(".immich_rs_write_probe");
+            fs::write(&probe, b"ok")?;
+            let _ = fs::remove_file(&probe);
+            Ok(format!("Local storage OK & writable: {}", dir.display()))
+        }
+        StorageMode::Nfs => {
+            let mnt = config
+                .nfs_mount_point
+                .as_ref()
+                .ok_or_else(|| anyhow!("NFS mount point is not configured"))?;
+            if !mnt.exists() {
+                return Err(anyhow!("NFS mount point does not exist: {}", mnt.display()));
+            }
+            let mounted = is_mount_point(mnt);
+            let test_dir = config.uploads_dir();
+            fs::create_dir_all(&test_dir)
+                .map_err(|e| anyhow!("Cannot create/access uploads dir {}: {}", test_dir.display(), e))?;
+            let probe = test_dir.join(".immich_rs_nfs_probe");
+            fs::write(&probe, b"ok")
+                .map_err(|e| anyhow!("NFS path is not writable ({}): {}", test_dir.display(), e))?;
+            let _ = fs::remove_file(&probe);
+            if mounted {
+                Ok(format!(
+                    "NFS OK (mounted at {}, writable: {})",
+                    mnt.display(),
+                    test_dir.display()
+                ))
+            } else {
+                Ok(format!(
+                    "NFS path writable ({}) [note: {} is not listed as an active mount in /proc/mounts]",
+                    test_dir.display(),
+                    mnt.display()
+                ))
+            }
+        }
+        StorageMode::S3a => {
+            if config.s3_endpoint.trim().is_empty() || config.s3_bucket.trim().is_empty() {
+                return Err(anyhow!("S3 endpoint and bucket are required"));
+            }
+            let creds = (config.s3_access_key.clone(), config.s3_secret_key.clone());
+            let (url, host, uri_q) =
+                build_s3_url_and_path(config, &config.s3_bucket, "", &[("list-type", "2"), ("max-keys", "1")]);
+            let (canonical_uri, canonical_query) = uri_q.split_once('|').unwrap_or(("/", ""));
+            let empty_hash = sha256_hex(b"");
+            let (amz_date, auth) = sign_sigv4(
+                "GET",
+                canonical_uri,
+                canonical_query,
+                &host,
+                &config.s3_region,
+                &creds.0,
+                &creds.1,
+                &empty_hash,
+                &[],
+            );
+            let resp = s3_agent()
+                .get(&url)
+                .set("Host", &host)
+                .set("x-amz-date", &amz_date)
+                .set("x-amz-content-sha256", &empty_hash)
+                .set("Authorization", &auth)
+                .call();
+            match resp {
+                Ok(r) => Ok(format!(
+                    "S3A OK (HTTP {} from {} / bucket '{}')",
+                    r.status(),
+                    config.s3_endpoint,
+                    config.s3_bucket
+                )),
+                Err(ureq::Error::Status(code, _)) => Err(anyhow!(
+                    "S3A responded with HTTP {} from {} / bucket '{}'",
+                    code,
+                    config.s3_endpoint,
+                    config.s3_bucket
+                )),
+                Err(e) => Err(anyhow!(
+                    "S3A connection failed to {}: {}",
+                    config.s3_endpoint,
+                    e
+                )),
+            }
+        }
+    }
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);

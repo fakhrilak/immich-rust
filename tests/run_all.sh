@@ -24,6 +24,8 @@ TESTS=(
   "test_05_nfs_mode_check.sh"
   "test_06_web_login_cookie.sh"
   "test_07_iphone_and_albums.sh"
+  "test_08_ftp_webdav_notes_and_thumb.sh"
+  "test_09_rbac_and_storage_ui.sh"
 )
 
 PASS=0

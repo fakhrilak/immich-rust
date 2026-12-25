@@ -7,6 +7,7 @@ mod immich_compat;
 mod iphone;
 mod media;
 mod policy;
+mod rbac;
 mod routes;
 mod storage;
 mod webdav;
@@ -31,6 +32,7 @@ use crate::db::Database;
 pub struct AppState {
     pub db: Database,
     pub config: Config,
+    pub runtime_config: Arc<std::sync::RwLock<Config>>,
     pub scan_lock: Arc<Mutex<()>>,
     pub thumb_sem: Arc<Semaphore>,
 }
@@ -52,14 +54,31 @@ async fn async_main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = Config::from_env();
+    let mut config = Config::from_env();
     info!(
-        "Loaded config from {} (storage_mode={}, tls_enabled={}, enforce_zilog_policies={})",
+        "Loaded config from {} (exists={}, storage_mode={}, tls_enabled={}, enforce_zilog_policies={})",
         config.config_file.display(),
+        config.config_file.exists(),
         config.storage_mode.as_str(),
         config.tls_enabled,
         config.enforce_zilog_policies
     );
+
+    // Always ensure data_dir exists and auto-generate SQLite DB (with Ranger RBAC seed) on first start
+    std::fs::create_dir_all(&config.data_dir)?;
+    let db_existed = config.db_path().exists();
+    let db = Database::open(&config.db_path())?;
+    if !db_existed {
+        info!("First start: auto-generated database at {}", config.db_path().display());
+    }
+
+    // Apply any UI-configured connection & storage settings persisted in SQLite
+    if let Ok(settings) = db.get_all_settings() {
+        if !settings.is_empty() {
+            info!("Applying {} UI-configured setting(s) from database", settings.len());
+            config.apply_settings_map(&settings);
+        }
+    }
 
     if config.storage_mode == StorageMode::Nfs {
         if let Err(e) = storage::ensure_nfs_mounted(&config) {
@@ -67,19 +86,18 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    std::fs::create_dir_all(&config.data_dir)?;
-    std::fs::create_dir_all(config.uploads_dir())?;
-    std::fs::create_dir_all(config.thumbs_dir())?;
-    std::fs::create_dir_all(&config.library_dir)?;
+    let _ = std::fs::create_dir_all(config.uploads_dir());
+    let _ = std::fs::create_dir_all(config.thumbs_dir());
+    let _ = std::fs::create_dir_all(&config.library_dir);
     if config.is_s3a() {
-        std::fs::create_dir_all(config.s3_cache_dir())?;
-        std::fs::create_dir_all(config.s3_staging_dir())?;
+        let _ = std::fs::create_dir_all(config.s3_cache_dir());
+        let _ = std::fs::create_dir_all(config.s3_staging_dir());
     }
 
-    let db = Database::open(&config.db_path())?;
     let state = AppState {
         db,
         config: config.clone(),
+        runtime_config: Arc::new(std::sync::RwLock::new(config.clone())),
         scan_lock: Arc::new(Mutex::new(())),
         thumb_sem: Arc::new(Semaphore::new(1)),
     };
@@ -212,6 +230,14 @@ async fn async_main() -> anyhow::Result<()> {
                                 info!(
                                     "Documents index for {}: {} updated, {} removed",
                                     u.username, added, removed
+                                );
+                            }
+                            let (n_add, n_upd, n_rem, n_unch) =
+                                routes::reconcile_notes_index(&db, &cfg, &u);
+                            if n_add + n_upd + n_rem > 0 {
+                                info!(
+                                    "Notes index for {}: {} added, {} updated, {} removed ({} unchanged)",
+                                    u.username, n_add, n_upd, n_rem, n_unch
                                 );
                             }
                         }

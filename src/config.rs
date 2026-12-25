@@ -343,6 +343,96 @@ impl Config {
         self.data_dir.join("immich.db")
     }
 
+    /// Applies UI-configured settings stored in SQLite `app_settings` on top of this Config.
+    pub fn apply_settings_map(&mut self, map: &HashMap<String, String>) {
+        if let Some(v) = map.get("storage_mode") {
+            if !v.trim().is_empty() {
+                self.storage_mode = StorageMode::parse(v);
+            }
+        }
+        if let Some(v) = map.get("nfs_server") {
+            self.nfs_server = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
+        }
+        if let Some(v) = map.get("nfs_mount_point") {
+            self.nfs_mount_point = if v.trim().is_empty() { None } else { Some(PathBuf::from(v.trim())) };
+        }
+        if let Some(v) = map.get("nfs_options") {
+            if !v.trim().is_empty() {
+                self.nfs_options = v.trim().to_string();
+            }
+        }
+        if let Some(v) = map.get("library_dir") {
+            if !v.trim().is_empty() {
+                self.library_dir_raw = v.trim().to_string();
+                self.library_dir = if is_s3_uri(&self.library_dir_raw) {
+                    self.data_dir.join("s3-staging").join("library")
+                } else {
+                    PathBuf::from(&self.library_dir_raw)
+                };
+            }
+        }
+        if let Some(v) = map.get("uploads_dir") {
+            if !v.trim().is_empty() {
+                self.uploads_dir_raw = v.trim().to_string();
+            }
+        }
+        if let Some(v) = map.get("thumbs_dir") {
+            if !v.trim().is_empty() {
+                self.thumbs_dir_raw = v.trim().to_string();
+            }
+        }
+        if let Some(v) = map.get("ftp_dir") {
+            if !v.trim().is_empty() {
+                self.ftp_dir_raw = v.trim().to_string();
+            }
+        }
+        if let Some(v) = map.get("encoded_video_dir") {
+            if !v.trim().is_empty() {
+                self.encoded_video_dir_raw = v.trim().to_string();
+            }
+        }
+        if let Some(v) = map.get("s3_endpoint") {
+            if !v.trim().is_empty() {
+                self.s3_endpoint = v.trim().trim_end_matches('/').to_string();
+            }
+        }
+        if let Some(v) = map.get("s3_region") {
+            if !v.trim().is_empty() {
+                self.s3_region = v.trim().to_string();
+            }
+        }
+        if let Some(v) = map.get("s3_bucket") {
+            if !v.trim().is_empty() {
+                self.s3_bucket = v.trim().to_string();
+            }
+        }
+        if let Some(v) = map.get("s3_access_key") {
+            self.s3_access_key = v.trim().to_string();
+        }
+        if let Some(v) = map.get("s3_secret_key") {
+            if !v.is_empty() {
+                self.s3_secret_key = v.clone();
+            }
+        }
+        if let Some(v) = map.get("s3_force_path_style") {
+            self.s3_force_path_style = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Some(v) = map.get("enforce_zilog_policies") {
+            self.enforce_zilog_policies = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+        if let Some(v) = map.get("zilog_policies_path") {
+            if !v.trim().is_empty() {
+                self.zilog_policies_path = PathBuf::from(v.trim());
+            }
+        }
+    }
+
     pub fn s3_cache_dir(&self) -> PathBuf {
         self.data_dir.join("s3-cache")
     }

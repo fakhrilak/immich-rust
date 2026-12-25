@@ -1,6 +1,8 @@
 const state = {
   user: null,
+  token: localStorage.getItem("immich_rs_token") || "",
   needsSetup: false,
+  storageConfigured: true,
   libraryDir: "",
   view: "timeline",
   activeAlbum: null,
@@ -61,10 +63,12 @@ function formatDateHeading(iso) {
 }
 
 async function api(url, opts = {}) {
+  const authHeader = state.token ? { Authorization: `Bearer ${state.token}` } : {};
   const res = await fetch(url, {
     credentials: "same-origin",
     ...opts,
     headers: {
+      ...authHeader,
       ...(opts.body && !(opts.body instanceof FormData)
         ? { "Content-Type": "application/json" }
         : {}),
@@ -81,6 +85,7 @@ async function api(url, opts = {}) {
 async function init() {
   const health = await api("/api/health");
   state.needsSetup = health.needs_setup;
+  state.storageConfigured = health.storage_configured !== false;
   state.libraryDir = health.library_dir || "";
   $("library-dir-label").textContent = state.libraryDir;
 
@@ -126,7 +131,9 @@ function enterApp() {
   loadAlbums();
   const pathView = window.location.pathname.replace(/^\/+/, "").split("/")[0];
   const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library"];
-  if (validViews.includes(pathView) && pathView !== "timeline") {
+  if (!state.storageConfigured) {
+    switchView("library", true);
+  } else if (validViews.includes(pathView) && pathView !== "timeline") {
     switchView(pathView, false);
   } else {
     loadAssets();
@@ -146,6 +153,8 @@ $("auth-form").addEventListener("submit", async (e) => {
       body: JSON.stringify({ username, password }),
     });
     state.user = data.user;
+    state.token = data.token || data.accessToken || "";
+    if (state.token) localStorage.setItem("immich_rs_token", state.token);
     state.needsSetup = false;
     enterApp();
   } catch (err) {
@@ -155,8 +164,12 @@ $("auth-form").addEventListener("submit", async (e) => {
 });
 
 async function doLogout() {
-  await api("/api/auth/logout", { method: "POST" });
+  try {
+    await api("/api/auth/logout", { method: "POST" });
+  } catch {}
   state.user = null;
+  state.token = "";
+  localStorage.removeItem("immich_rs_token");
   showAuth(false);
 }
 $("logout-btn").addEventListener("click", doLogout);
@@ -165,28 +178,38 @@ $("mobile-user-btn").addEventListener("click", () => switchView("library"));
 
 // Navigation
 document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => switchView(btn.dataset.view, true));
+  btn.addEventListener("click", () => {
+    state.activeAlbum = null;
+    switchView(btn.dataset.view, true);
+  });
 });
 
 window.addEventListener("popstate", () => {
   const pathView = window.location.pathname.replace(/^\/+/, "").split("/")[0];
   const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library"];
+  state.activeAlbum = null;
   switchView(validViews.includes(pathView) ? pathView : "timeline", false);
 });
 
 function switchView(view, pushUrl = true) {
   state.view = view;
+  const inAlbumDetail = view === "timeline" && !!state.activeAlbum;
   if (view !== "timeline") state.activeAlbum = null;
 
   if (pushUrl) {
-    const targetPath = view === "timeline" ? "/" : `/${view}`;
+    const targetPath = inAlbumDetail
+      ? "/albums"
+      : view === "timeline"
+      ? "/"
+      : `/${view}`;
     if (window.location.pathname !== targetPath) {
       window.history.pushState({ view }, "", targetPath);
     }
   }
 
+  const activeNavView = inAlbumDetail ? "albums" : view;
   document.querySelectorAll(".nav-item").forEach((b) => {
-    b.classList.toggle("active", b.dataset.view === view);
+    b.classList.toggle("active", b.dataset.view === activeNavView);
   });
 
   $("view-timeline").classList.toggle(
@@ -211,6 +234,7 @@ function switchView(view, pushUrl = true) {
   } else if (view === "library") {
     loadStats();
     if (state.user?.role === "admin") loadUsers();
+    loadSystemRbacAndStorage();
   }
 }
 
@@ -514,7 +538,7 @@ function renderAlbums() {
     card.addEventListener("click", (e) => {
       if (e.target.dataset.del) return;
       state.activeAlbum = al;
-      switchView("timeline");
+      switchView("timeline", true);
     });
     card.querySelector("[data-del]").addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -1192,8 +1216,10 @@ async function loadBlogPosts() {
   const statsEl = $("blog-stats-bar");
   listEl.innerHTML = '<div class="muted" style="font-size:13px;">Loading shared notes...</div>';
   try {
-    const data = await api("/api/blog");
-    const notesRes = await api("/api/blog/notes").catch(() => ({ notes: [] }));
+    const [data, notesRes] = await Promise.all([
+      api("/api/blog"),
+      api("/api/blog/notes").catch(() => ({ notes: [] })),
+    ]);
     const posts = Array.isArray(data?.posts) ? data.posts : [];
     const integratedNotes = Array.isArray(notesRes?.notes) ? notesRes.notes : [];
     const activeCount = posts.filter((p) => !p.expired).length;
@@ -1226,7 +1252,7 @@ async function loadBlogPosts() {
 
     const renderThumbBox = (src) =>
       src
-        ? `<div style="height:152px;overflow:hidden;border-bottom:1px solid rgba(255,255,255,0.06);background:#09090b;"><img src="${escapeHtml(src)}" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>`
+        ? `<div style="height:152px;overflow:hidden;border-bottom:1px solid rgba(255,255,255,0.06);background:#09090b;"><img src="${escapeHtml(src)}" alt="" loading="lazy" decoding="async" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>`
         : `<div style="height:152px;border-bottom:1px solid rgba(255,255,255,0.05);background:linear-gradient(135deg,#16161a,#0e0e11);"></div>`;
 
     const sharedSectionHtml = posts.length
@@ -1235,7 +1261,7 @@ async function loadBlogPosts() {
         ${posts
           .map((p) => {
             const shareUrl = `${window.location.origin}/blog/${p.id}`;
-            const thumb = extractThumb(p.content_html);
+            const thumb = p.thumbnail || extractThumb(p.content_html);
             const pill = p.expired
               ? '<span style="background:rgba(255,79,94,0.14);color:#ff6b78;border:1px solid rgba(255,79,94,0.3);padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;">EXPIRED</span>'
               : p.expires_at
@@ -1268,93 +1294,115 @@ async function loadBlogPosts() {
       `
       : "";
 
-    const notesSectionHtml = integratedNotes.length
-      ? `
-        <div style="grid-column:1/-1;font-size:12px;font-weight:700;color:#a1a1aa;text-transform:uppercase;letter-spacing:0.06em;margin-top:14px;">My Notes from .zilog-notes (${integratedNotes.length})</div>
-        ${integratedNotes
-          .map((n, idx) => `
-            <div style="background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:14px;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;">
-              ${renderThumbBox(n.thumbnail || extractThumb(n.content_html))}
-              <div style="padding:16px 18px;display:flex;flex-direction:column;justify-content:space-between;flex:1;gap:12px;">
-                <div>
-                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-                    <span style="background:rgba(255,79,94,0.14);color:#ff6b78;border:1px solid rgba(255,79,94,0.28);padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;">${escapeHtml(n.folder)}</span>
-                    <span class="muted" style="font-size:11px;">${n.updated_at ? new Date(n.updated_at).toLocaleDateString() : ""}</span>
+    const BLOG_PAGE_SIZE = 24;
+    let visibleNotesCount = BLOG_PAGE_SIZE;
+
+    const renderBlogList = () => {
+      const visibleNotes = integratedNotes.slice(0, visibleNotesCount);
+      const remaining = integratedNotes.length - visibleNotes.length;
+      const notesSectionHtml = integratedNotes.length
+        ? `
+          <div style="grid-column:1/-1;font-size:12px;font-weight:700;color:#a1a1aa;text-transform:uppercase;letter-spacing:0.06em;margin-top:14px;">My Notes from .zilog-notes (${integratedNotes.length})</div>
+          ${visibleNotes
+            .map((n, idx) => `
+              <div style="background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:14px;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;content-visibility:auto;contain-intrinsic-size:280px;">
+                ${renderThumbBox(n.thumbnail)}
+                <div style="padding:16px 18px;display:flex;flex-direction:column;justify-content:space-between;flex:1;gap:12px;">
+                  <div>
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                      <span style="background:rgba(255,79,94,0.14);color:#ff6b78;border:1px solid rgba(255,79,94,0.28);padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;">${escapeHtml(n.folder)}</span>
+                      <span class="muted" style="font-size:11px;">${n.updated_at ? new Date(n.updated_at).toLocaleDateString() : ""}</span>
+                    </div>
+                    <div style="font-weight:700;color:#fff;font-size:15.5px;line-height:1.35;">${escapeHtml(n.title)}</div>
                   </div>
-                  <div style="font-weight:700;color:#fff;font-size:15.5px;line-height:1.35;">${escapeHtml(n.title)}</div>
-                </div>
-                <div style="display:flex;gap:8px;align-items:center;padding-top:10px;border-top:1px solid rgba(255,255,255,0.06);">
-                  <button type="button" class="btn-secondary small" style="border-radius:8px;" data-note-read="${idx}">Read Note</button>
-                  <button type="button" class="btn-primary small" style="border-radius:8px;margin-left:auto;" data-note-share="${idx}">Share URL</button>
+                  <div style="display:flex;gap:8px;align-items:center;padding-top:10px;border-top:1px solid rgba(255,255,255,0.06);">
+                    <button type="button" class="btn-secondary small" style="border-radius:8px;" data-note-read="${idx}">Read Note</button>
+                    <button type="button" class="btn-primary small" style="border-radius:8px;margin-left:auto;" data-note-share="${idx}">Share URL</button>
+                  </div>
                 </div>
               </div>
-            </div>
-          `)
-          .join("")}
-      `
-      : '<div style="grid-column:1/-1;background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:24px;text-align:center;" class="muted">No synced notes found in .zilog-notes yet.</div>';
+            `)
+            .join("")}
+          ${remaining > 0 ? `<div style="grid-column:1/-1;text-align:center;margin-top:8px;"><button type="button" class="btn-secondary" id="blog-load-more-btn" style="border-radius:10px;padding:10px 22px;">Load More Notes (${remaining} remaining)</button></div>` : ""}
+        `
+        : '<div style="grid-column:1/-1;background:#111114;border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:24px;text-align:center;" class="muted">No synced notes found in .zilog-notes yet.</div>';
 
-    listEl.innerHTML = sharedSectionHtml + notesSectionHtml;
+      listEl.innerHTML = sharedSectionHtml + notesSectionHtml;
 
-    listEl.querySelectorAll("[data-note-read]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const n = integratedNotes[Number(btn.getAttribute("data-note-read"))];
-        if (!n) return;
-        const readerBox = $("blog-reader-box");
-        readerBox.classList.remove("hidden");
-        readerBox.innerHTML = `
-          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.08);">
-            <div>
-              <div style="font-size:11.5px;color:#8e8e93;margin-bottom:4px;text-transform:uppercase;">Notes / ${escapeHtml(n.folder)}</div>
-              <h3 style="margin:0;font-size:21px;color:#fff;">${escapeHtml(n.title)}</h3>
-            </div>
-            <button type="button" class="btn-secondary small" style="border-radius:8px;" onclick="document.getElementById('blog-reader-box').classList.add('hidden')">Close</button>
-          </div>
-          <div class="blog-prose" style="line-height:1.6;color:#e4e4e7;font-size:14.5px;">${n.content_html}</div>
-        `;
-        readerBox.scrollIntoView({ behavior: "smooth", block: "start" });
+      $("blog-load-more-btn")?.addEventListener("click", () => {
+        visibleNotesCount += BLOG_PAGE_SIZE;
+        renderBlogList();
       });
-    });
 
-    listEl.querySelectorAll("[data-note-share]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const n = integratedNotes[Number(btn.getAttribute("data-note-share"))];
-        if (!n) return;
-        const choice = window.prompt(
-          `Expire link for "${n.title}" in:\n1 = 1 Hour\n2 = 24 Hours\n3 = 7 Days\n4 = 30 Days\n0 = Permanent`,
-          "2"
-        );
-        if (choice === null) return;
-        const map = { "1": 3600, "2": 86400, "3": 604800, "4": 2592000, "0": null };
-        const expSecs = choice.trim() in map ? map[choice.trim()] : 86400;
-        const res = await api("/api/blog/share", {
-          method: "POST",
-          body: JSON.stringify({ note_path: n.path, expires_in_seconds: expSecs }),
+      listEl.querySelectorAll("[data-note-read]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const n = integratedNotes[Number(btn.getAttribute("data-note-read"))];
+          if (!n) return;
+          const readerBox = $("blog-reader-box");
+          readerBox.classList.remove("hidden");
+          readerBox.innerHTML = `<div class="muted" style="font-size:13px;">Loading note...</div>`;
+          readerBox.scrollIntoView({ behavior: "smooth", block: "start" });
+          try {
+            const detail = await api(`/api/blog/note?path=${encodeURIComponent(n.path)}`);
+            const full = detail?.note || n;
+            readerBox.innerHTML = `
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.08);">
+                <div>
+                  <div style="font-size:11.5px;color:#8e8e93;margin-bottom:4px;text-transform:uppercase;">Notes / ${escapeHtml(full.folder)}</div>
+                  <h3 style="margin:0;font-size:21px;color:#fff;">${escapeHtml(full.title)}</h3>
+                </div>
+                <button type="button" class="btn-secondary small" style="border-radius:8px;" onclick="document.getElementById('blog-reader-box').classList.add('hidden')">Close</button>
+              </div>
+              <div class="blog-prose" style="line-height:1.6;color:#e4e4e7;font-size:14.5px;">${full.content_html || ""}</div>
+            `;
+          } catch (err) {
+            readerBox.innerHTML = `<div style="color:#ff6b78;">Failed loading note: ${escapeHtml(err.message)}</div>`;
+          }
         });
-        const fullUrl = `${window.location.origin}${res.path}`;
-        await navigator.clipboard.writeText(fullUrl).catch(() => {});
-        showToast(`Shared! URL copied: ${fullUrl}`);
-        loadBlogPosts();
       });
-    });
 
-    listEl.querySelectorAll("[data-blog-read]").forEach((btn) => {
-      btn.addEventListener("click", () => openBlogById(btn.getAttribute("data-blog-read")));
-    });
-    listEl.querySelectorAll("[data-blog-copy]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        await navigator.clipboard.writeText(btn.getAttribute("data-blog-copy"));
-        showToast("Share URL copied!");
+      listEl.querySelectorAll("[data-note-share]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const n = integratedNotes[Number(btn.getAttribute("data-note-share"))];
+          if (!n) return;
+          const choice = window.prompt(
+            `Expire link for "${n.title}" in:\n1 = 1 Hour\n2 = 24 Hours\n3 = 7 Days\n4 = 30 Days\n0 = Permanent`,
+            "2"
+          );
+          if (choice === null) return;
+          const map = { "1": 3600, "2": 86400, "3": 604800, "4": 2592000, "0": null };
+          const expSecs = choice.trim() in map ? map[choice.trim()] : 86400;
+          const res = await api("/api/blog/share", {
+            method: "POST",
+            body: JSON.stringify({ note_path: n.path, expires_in_seconds: expSecs }),
+          });
+          const fullUrl = `${window.location.origin}${res.path}`;
+          await navigator.clipboard.writeText(fullUrl).catch(() => {});
+          showToast(`Shared! URL copied: ${fullUrl}`);
+          loadBlogPosts();
+        });
       });
-    });
-    listEl.querySelectorAll("[data-blog-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.getAttribute("data-blog-del");
-        await api(`/api/blog/${encodeURIComponent(id)}`, { method: "DELETE" });
-        showToast("Share link revoked");
-        loadBlogPosts();
+
+      listEl.querySelectorAll("[data-blog-read]").forEach((btn) => {
+        btn.addEventListener("click", () => openBlogById(btn.getAttribute("data-blog-read")));
       });
-    });
+      listEl.querySelectorAll("[data-blog-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await navigator.clipboard.writeText(btn.getAttribute("data-blog-copy"));
+          showToast("Share URL copied!");
+        });
+      });
+      listEl.querySelectorAll("[data-blog-del]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-blog-del");
+          await api(`/api/blog/${encodeURIComponent(id)}`, { method: "DELETE" });
+          showToast("Share link revoked");
+          loadBlogPosts();
+        });
+      });
+    };
+
+    renderBlogList();
   } catch (err) {
     listEl.innerHTML = `<div style="color:#ff6b78;">Failed loading blog posts: ${escapeHtml(err.message)}</div>`;
   }
@@ -1630,6 +1678,332 @@ $("iphone-cancel-btn")?.addEventListener("click", async () => {
     showToast("Membatalkan import iPhone...");
   } catch (e) {
     showToast("Cancel gagal: " + e.message);
+  }
+});
+
+// =====================================================================
+// Storage & Connection Config + Apache Ranger RBAC UI
+// =====================================================================
+
+function hasRbacPerm(permsMap, resource, perm) {
+  const arr = permsMap?.[resource] || [];
+  return arr.includes(perm) || arr.includes("admin");
+}
+
+function toggleStorageModeFields() {
+  const mode = $("sc-mode")?.value || "local";
+  $("sc-nfs-fields")?.classList.toggle("hidden", mode !== "nfs");
+  $("sc-s3-fields")?.classList.toggle("hidden", mode !== "s3a");
+  document.querySelectorAll("[data-sc-mode]").forEach((card) => {
+    card.classList.toggle("active", card.getAttribute("data-sc-mode") === mode);
+  });
+}
+
+function setStorageStatus(text, kind = "") {
+  const msg = $("sc-status-msg");
+  if (!msg) return;
+  msg.textContent = text;
+  msg.className = "console-status" + (kind ? ` ${kind}` : " muted");
+}
+
+function collectStorageForm() {
+  return {
+    storage_mode: $("sc-mode")?.value || "local",
+    library_dir: $("sc-library-dir")?.value?.trim() || undefined,
+    uploads_dir: $("sc-uploads-dir")?.value?.trim() || undefined,
+    thumbs_dir: $("sc-thumbs-dir")?.value?.trim() || undefined,
+    ftp_dir: $("sc-ftp-dir")?.value?.trim() || undefined,
+    nfs_server: $("sc-nfs-server")?.value?.trim() || "",
+    nfs_mount_point: $("sc-nfs-mount")?.value?.trim() || "",
+    nfs_options: $("sc-nfs-options")?.value?.trim() || undefined,
+    s3_endpoint: $("sc-s3-endpoint")?.value?.trim() || undefined,
+    s3_region: $("sc-s3-region")?.value?.trim() || undefined,
+    s3_bucket: $("sc-s3-bucket")?.value?.trim() || undefined,
+    s3_access_key: $("sc-s3-ak")?.value?.trim() || "",
+    s3_secret_key: $("sc-s3-sk")?.value || "",
+    s3_force_path_style: Boolean($("sc-s3-pathstyle")?.checked),
+  };
+}
+
+async function loadStorageConfig() {
+  const panel = $("storage-config-panel");
+  if (!panel) return;
+  try {
+    const c = await api("/api/system/storage");
+    panel.classList.remove("hidden");
+    $("sc-source-badge").textContent = `source: ${c.config_source || "-"}`;
+    $("sc-mode").value = c.storage_mode || "local";
+    $("sc-library-dir").value = c.library_dir || "";
+    $("sc-uploads-dir").value = c.uploads_dir || "";
+    $("sc-thumbs-dir").value = c.thumbs_dir || "";
+    $("sc-ftp-dir").value = c.ftp_dir || "";
+    $("sc-nfs-server").value = c.nfs_server || "";
+    $("sc-nfs-mount").value = c.nfs_mount_point || "";
+    $("sc-nfs-options").value = c.nfs_options || "";
+    $("sc-s3-endpoint").value = c.s3_endpoint || "";
+    $("sc-s3-region").value = c.s3_region || "";
+    $("sc-s3-bucket").value = c.s3_bucket || "";
+    $("sc-s3-ak").value = c.s3_access_key || "";
+    $("sc-s3-sk").value = "";
+    $("sc-s3-sk-hint").textContent = c.s3_secret_key_set ? "(tersimpan)" : "";
+    $("sc-s3-pathstyle").checked = c.s3_force_path_style !== false;
+    toggleStorageModeFields();
+  } catch {
+    panel.classList.add("hidden");
+  }
+}
+
+async function loadRbacPolicies() {
+  const list = $("rbac-policies-list");
+  if (!list) return;
+  try {
+    const data = await api("/api/rbac/policies");
+    const policies = data.policies || [];
+    list.innerHTML = policies.map((p) => {
+      const isDeny = p.effect === "deny";
+      const subjectChips = [
+        ...(p.groups || []).map((g) => `<span class="meta-chip">group:${escapeHtml(g)}</span>`),
+        ...(p.users || []).map((u) => `<span class="meta-chip">user:${escapeHtml(u)}</span>`),
+      ].join("");
+      const permChips = (p.perms || []).map((pm) => `<span class="meta-chip perm">${escapeHtml(pm)}</span>`).join("");
+      return `<div class="policy-card${isDeny ? " deny" : ""}">
+        <div style="font-size:0.84rem;min-width:0;flex:1;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="effect-badge ${isDeny ? "deny" : "allow"}">${escapeHtml(p.effect.toUpperCase())}</span>
+            <strong style="color:#fff;">${escapeHtml(p.name)}</strong>
+            <span class="muted">${escapeHtml(p.service)} / <code>${escapeHtml(p.resource)}</code></span>
+            ${p.is_enabled ? "" : `<span class="meta-chip" style="color:#fbbf24;">DISABLED</span>`}
+          </div>
+          <div class="chip-row">${subjectChips}${permChips}</div>
+        </div>
+        <button class="btn-ghost small" type="button" data-del-policy="${escapeHtml(p.id)}" style="color:#f87171;border:1px solid rgba(248,113,113,0.28);">Delete</button>
+      </div>`;
+    }).join("") || `<div class="muted" style="font-size:0.82rem;">Belum ada policy.</div>`;
+    list.querySelectorAll("[data-del-policy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-del-policy");
+        try {
+          await api(`/api/rbac/policies/${encodeURIComponent(id)}`, { method: "DELETE" });
+          showToast("Policy dihapus");
+          loadRbacPolicies();
+        } catch (e) {
+          showToast("Gagal hapus policy: " + e.message);
+        }
+      });
+    });
+  } catch (e) {
+    list.innerHTML = `<div class="muted">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function loadRbacGroupsAndUsers() {
+  const gList = $("rbac-groups-list");
+  const uList = $("rbac-users-groups-list");
+  if (!gList || !uList) return;
+  try {
+    const [gData, uData] = await Promise.all([api("/api/rbac/groups"), api("/api/rbac/users")]);
+    gList.innerHTML = (gData.groups || []).map((g) =>
+      `<span class="group-pill">
+        <span>${escapeHtml(g.name)}</span>
+        <span class="muted" style="font-size:0.72rem;">${g.member_count}</span>
+        ${["admins", "users"].includes(g.name) ? "" : `<button type="button" data-del-group="${escapeHtml(g.id)}" style="background:none;border:none;color:#f87171;cursor:pointer;font-size:0.95rem;line-height:1;">×</button>`}
+      </span>`
+    ).join("");
+    gList.querySelectorAll("[data-del-group]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/api/rbac/groups/${encodeURIComponent(btn.getAttribute("data-del-group"))}`, { method: "DELETE" });
+          loadRbacGroupsAndUsers();
+        } catch (e) { showToast(e.message); }
+      });
+    });
+    uList.innerHTML = (uData.users || []).map((u) =>
+      `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;border:1px solid rgba(255,255,255,0.08);border-radius:12px;background:rgba(255,255,255,0.025);font-size:0.83rem;">
+        <span><strong style="color:#fff;">${escapeHtml(u.username)}</strong> <span class="meta-chip" style="margin-left:6px;">${escapeHtml(u.role)}</span></span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input class="console-input" type="text" data-ug-input="${escapeHtml(u.id)}" value="${escapeHtml((u.groups || []).join(", "))}" placeholder="admins, users" style="width:200px;padding:6px 10px;font-size:0.79rem;" />
+          <button type="button" class="btn-ghost small" data-ug-save="${escapeHtml(u.id)}" style="border:1px solid rgba(255,255,255,0.14);">Save</button>
+        </div>
+      </div>`
+    ).join("");
+    uList.querySelectorAll("[data-ug-save]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = btn.getAttribute("data-ug-save");
+        const inp = uList.querySelector(`[data-ug-input="${uid}"]`);
+        const groups = (inp?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        try {
+          await api(`/api/rbac/users/${encodeURIComponent(uid)}/groups`, {
+            method: "PUT",
+            body: JSON.stringify({ groups }),
+          });
+          showToast("Groups updated");
+          loadRbacGroupsAndUsers();
+        } catch (e) { showToast(e.message); }
+      });
+    });
+  } catch (e) {
+    uList.innerHTML = `<div class="muted">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function loadRbacAudit() {
+  const box = $("rbac-audit-list");
+  if (!box) return;
+  try {
+    const data = await api("/api/rbac/audit?limit=50");
+    box.innerHTML = (data.logs || []).map((l) => {
+      const color = l.decision === "deny" ? "#f87171" : "#4ade80";
+      return `<div style="padding:6px 10px;border-left:2px solid ${color};background:rgba(255,255,255,0.02);">
+        <span style="color:${color};font-weight:700;">${escapeHtml(l.decision.toUpperCase())}</span>
+        <strong>${escapeHtml(l.username)}</strong> · <code>${escapeHtml(l.resource)}:${escapeHtml(l.perm)}</code>
+        <span class="muted"> · ${escapeHtml(l.detail || "")} (${escapeHtml((l.created_at || "").slice(0, 19).replace("T", " "))})</span>
+      </div>`;
+    }).join("") || `<div class="muted">Belum ada audit log.</div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="muted">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function loadSystemRbacAndStorage() {
+  try {
+    const me = await api("/api/rbac/me");
+    const perms = me.permissions || {};
+    if (hasRbacPerm(perms, "system:storage", "read")) {
+      loadStorageConfig();
+    } else {
+      $("storage-config-panel")?.classList.add("hidden");
+    }
+    const rbacPanel = $("rbac-admin-panel");
+    if (rbacPanel && hasRbacPerm(perms, "system:rbac", "read")) {
+      rbacPanel.classList.remove("hidden");
+      loadRbacPolicies();
+    } else {
+      rbacPanel?.classList.add("hidden");
+    }
+  } catch {
+    // ignore if unauthenticated
+  }
+}
+
+document.querySelectorAll("[data-sc-mode]").forEach((card) => {
+  card.addEventListener("click", () => {
+    const mode = card.getAttribute("data-sc-mode");
+    if ($("sc-mode")) $("sc-mode").value = mode;
+    toggleStorageModeFields();
+    setStorageStatus(`Mode dipilih: ${mode.toUpperCase()} — klik Save & Apply untuk menyimpan`, "");
+  });
+});
+
+$("sc-mode")?.addEventListener("change", toggleStorageModeFields);
+$("sc-test-btn")?.addEventListener("click", async () => {
+  setStorageStatus("Menguji koneksi storage...", "");
+  try {
+    const res = await api("/api/system/storage/test", {
+      method: "POST",
+      body: JSON.stringify(collectStorageForm()),
+    });
+    setStorageStatus(res.message || (res.ok ? "OK" : "Failed"), res.ok ? "ok" : "err");
+  } catch (e) {
+    setStorageStatus(e.message, "err");
+  }
+});
+$("storage-config-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  setStorageStatus("Menyimpan konfigurasi...", "");
+  try {
+    const res = await api("/api/system/storage", {
+      method: "PUT",
+      body: JSON.stringify(collectStorageForm()),
+    });
+    setStorageStatus(res.message || "Saved", res.restart_required ? "warn" : "ok");
+    $("sc-source-badge").textContent = `source: ${res.config?.config_source || "database"}`;
+    showToast("Konfigurasi storage disimpan!");
+  } catch (err) {
+    setStorageStatus(err.message, "err");
+  }
+});
+
+document.querySelectorAll("[data-rbac-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const tab = btn.getAttribute("data-rbac-tab");
+    document.querySelectorAll("[data-rbac-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+    ["policies", "groups", "simulator", "audit"].forEach((t) => {
+      $(`rbac-tab-${t}`)?.classList.toggle("hidden", t !== tab);
+    });
+    if (tab === "policies") loadRbacPolicies();
+    if (tab === "groups") loadRbacGroupsAndUsers();
+    if (tab === "audit") loadRbacAudit();
+  });
+});
+
+$("rbac-policy-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const users = $("rp-users").value.split(",").map((s) => s.trim()).filter(Boolean);
+  const groups = $("rp-groups").value.split(",").map((s) => s.trim()).filter(Boolean);
+  const perms = $("rp-perms").value.split(",").map((s) => s.trim()).filter(Boolean);
+  try {
+    await api("/api/rbac/policies", {
+      method: "POST",
+      body: JSON.stringify({
+        name: $("rp-name").value.trim(),
+        service: $("rp-service").value.trim() || "*",
+        resource: $("rp-resource").value.trim(),
+        effect: $("rp-effect").value,
+        users,
+        groups,
+        perms,
+        is_enabled: true,
+        priority: 100,
+      }),
+    });
+    $("rp-name").value = "";
+    $("rp-resource").value = "";
+    showToast("Policy ditambahkan");
+    loadRbacPolicies();
+  } catch (err) {
+    showToast("Gagal tambah policy: " + err.message);
+  }
+});
+
+$("rbac-group-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/rbac/groups", {
+      method: "POST",
+      body: JSON.stringify({ name: $("rg-name").value.trim(), description: $("rg-desc").value.trim() }),
+    });
+    $("rg-name").value = "";
+    $("rg-desc").value = "";
+    showToast("Group dibuat");
+    loadRbacGroupsAndUsers();
+  } catch (err) {
+    showToast("Gagal buat group: " + err.message);
+  }
+});
+
+$("rbac-sim-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const out = $("rbac-sim-result");
+  try {
+    const res = await api("/api/rbac/evaluate", {
+      method: "POST",
+      body: JSON.stringify({
+        username: $("rs-user").value.trim(),
+        resource: $("rs-resource").value.trim(),
+        perm: $("rs-perm").value,
+      }),
+    });
+    const ok = res.result?.allowed;
+    out.innerHTML = `<div class="sim-result-card ${ok ? "allow" : "deny"}">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+        <span class="effect-badge ${ok ? "allow" : "deny"}">${ok ? "ALLOW" : "DENY"}</span>
+        <strong style="color:#fff;">${escapeHtml(res.username)}</strong>
+        <span class="muted">→ <code>${escapeHtml(res.resource)}</code> : <code>${escapeHtml(res.perm)}</code></span>
+      </div>
+      <div class="muted">${escapeHtml(res.result?.reason || "")} · groups: ${escapeHtml((res.groups || []).join(", ") || "none")}</div>
+    </div>`;
+  } catch (err) {
+    out.textContent = err.message;
   }
 });
 

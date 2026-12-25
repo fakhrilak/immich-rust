@@ -534,6 +534,8 @@ pub fn encode_next_video_proxy(db: &Database, config: &Config) -> usize {
                     &vf,
                     "-c:v",
                     "libx264",
+                    "-threads",
+                    "1",
                     "-preset",
                     &preset,
                     "-crf",

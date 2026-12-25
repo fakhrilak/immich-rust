@@ -230,6 +230,23 @@ impl Database {
                 data BLOB NOT NULL,
                 PRIMARY KEY (post_id, filename)
             );
+
+            CREATE TABLE IF NOT EXISTS note_index (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                note_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                thumbnail TEXT,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                mtime_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, rel_path)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_note_index_user_updated
+                ON note_index(user_id, updated_at DESC);
             ",
         )?;
 
@@ -251,6 +268,142 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_assets_sorted ON assets(user_id, sorted_path)",
             [],
         );
+
+        // Runtime settings & Apache Ranger-style RBAC tables
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rbac_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rbac_user_groups (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                group_id TEXT NOT NULL REFERENCES rbac_groups(id) ON DELETE CASCADE,
+                PRIMARY KEY (user_id, group_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS rbac_policies (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                service TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                effect TEXT NOT NULL,
+                users_json TEXT NOT NULL DEFAULT '[]',
+                groups_json TEXT NOT NULL DEFAULT '[]',
+                perms_json TEXT NOT NULL DEFAULT '[]',
+                is_enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 100,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rbac_audit_logs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT,
+                username TEXT NOT NULL,
+                service TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                perm TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                policy_name TEXT,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rbac_audit_created
+                ON rbac_audit_logs(created_at DESC);
+            ",
+        )?;
+
+        // Seed default Ranger RBAC groups & policies (idempotent)
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO rbac_groups (id, name, description, created_at)
+             VALUES ('grp-admins', 'admins', 'Full system & storage administrators', ?1)",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO rbac_groups (id, name, description, created_at)
+             VALUES ('grp-users', 'users', 'Standard photo, video, notes & WebDAV users', ?1)",
+            params![now],
+        )?;
+
+        // Ensure existing users belong to their matching default group
+        conn.execute(
+            "INSERT OR IGNORE INTO rbac_user_groups (user_id, group_id)
+             SELECT id, CASE WHEN role = 'admin' THEN 'grp-admins' ELSE 'grp-users' END
+             FROM users",
+            [],
+        )?;
+
+        let default_policies: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, i32)] = &[
+            (
+                "pol-default-admins-all",
+                "default-admins-all",
+                "Allow admins full access to all services & resources",
+                "*",
+                "*",
+                "allow",
+                "[]",
+                r#"["admins"]"#,
+                r#"["read","write","delete","execute","admin"]"#,
+                100,
+            ),
+            (
+                "pol-default-users-media",
+                "default-users-media",
+                "Allow standard users to manage their own photos, videos, albums & iPhone sync",
+                "media",
+                "media:*",
+                "allow",
+                "[]",
+                r#"["users"]"#,
+                r#"["read","write","delete","execute"]"#,
+                50,
+            ),
+            (
+                "pol-default-users-notes",
+                "default-users-notes",
+                "Allow standard users to view & manage blog and shared notes",
+                "notes",
+                "notes:*",
+                "allow",
+                "[]",
+                r#"["users"]"#,
+                r#"["read","write","delete"]"#,
+                50,
+            ),
+            (
+                "pol-default-users-storage",
+                "default-users-storage",
+                "Allow standard users to access their own WebDAV & FTP space",
+                "storage",
+                "storage:*",
+                "allow",
+                "[]",
+                r#"["users"]"#,
+                r#"["read","write","delete","execute"]"#,
+                50,
+            ),
+        ];
+        for (id, name, desc, svc, res, eff, users_j, groups_j, perms_j, prio) in default_policies {
+            conn.execute(
+                "INSERT OR IGNORE INTO rbac_policies
+                 (id, name, description, service, resource, effect, users_json, groups_json, perms_json, is_enabled, priority, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?11)",
+                params![id, name, desc, svc, res, eff, users_j, groups_j, perms_j, prio, now],
+            )?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -282,6 +435,11 @@ impl Database {
             "INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, username, password_hash, role, now],
         )?;
+        let grp_id = if role == "admin" { "grp-admins" } else { "grp-users" };
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO rbac_user_groups (user_id, group_id) VALUES (?1, ?2)",
+            params![id, grp_id],
+        );
         Ok(User {
             id: id.to_string(),
             username: username.to_string(),
@@ -584,12 +742,15 @@ impl Database {
     }
 
     /// Directory listing for ftp/<user>/Photos or ftp/<user>/Videos answered from SQLite.
+    /// Falls back to `original_path` when `sorted_path` is NULL (e.g. on filesystems like
+    /// Zilog-FS NFSv3 that do not support hardlinks).
     pub fn list_folder_entries(&self, user_id: &str, media_type: &str) -> Result<Vec<FolderEntry>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, filename, file_size, taken_at, original_path, mime_type, sorted_path
+            "SELECT id, filename, file_size, taken_at, original_path, mime_type,
+                    COALESCE(sorted_path, original_path)
              FROM assets
-             WHERE user_id = ?1 AND media_type = ?2 AND sorted_path IS NOT NULL
+             WHERE user_id = ?1 AND media_type = ?2
              ORDER BY filename COLLATE NOCASE",
         )?;
         let rows = stmt.query_map(params![user_id, media_type], |r| {
@@ -612,7 +773,7 @@ impl Database {
 
     pub fn find_folder_entry(&self, user_id: &str, sorted_path: &str) -> Result<Option<FolderEntry>> {
         let conn = self.conn.lock().unwrap();
-        let entry = conn
+        let exact = conn
             .query_row(
                 "SELECT id, filename, file_size, taken_at, original_path, mime_type, sorted_path
                  FROM assets WHERE user_id = ?1 AND sorted_path = ?2 LIMIT 1",
@@ -630,7 +791,51 @@ impl Database {
                 },
             )
             .optional()?;
-        Ok(entry)
+        if exact.is_some() {
+            return Ok(exact);
+        }
+
+        // Virtual fallback for filesystems without hardlinks (e.g. Zilog-FS NFSv3) where
+        // `sorted_path` is NULL: resolve `.../Photos/<name>` or `.../Videos/<name>` directly
+        // against `original_path` suffix or `filename`.
+        let p = std::path::Path::new(sorted_path);
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+        let folder = p
+            .parent()
+            .and_then(|par| par.file_name())
+            .and_then(|n| n.to_str());
+        let media_type = match folder {
+            Some("Photos") => "image",
+            Some("Videos") => "video",
+            _ => return Ok(None),
+        };
+        let suffix = format!("%/{}", fname);
+        let fallback = conn
+            .query_row(
+                "SELECT id, filename, file_size, taken_at, original_path, mime_type,
+                        COALESCE(sorted_path, original_path)
+                 FROM assets
+                 WHERE user_id = ?1 AND media_type = ?2
+                   AND (original_path LIKE ?3 OR filename = ?4)
+                 ORDER BY CASE WHEN original_path LIKE ?3 THEN 0 ELSE 1 END
+                 LIMIT 1",
+                params![user_id, media_type, suffix, fname],
+                |r| {
+                    Ok(FolderEntry {
+                        id: r.get(0)?,
+                        filename: r.get(1)?,
+                        file_size: r.get(2)?,
+                        taken_at: r.get(3)?,
+                        original_path: r.get(4)?,
+                        mime_type: r.get(5)?,
+                        sorted_path: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(fallback)
     }
 
     /// Rows whose hardlink is registered in ftp/<user>/Photos or Videos, for startup validation.
@@ -1552,4 +1757,489 @@ impl Database {
             .optional()?;
         Ok(asset.map(|(m, d)| (m, d, false)))
     }
+
+    pub fn note_index_snapshot(
+        &self,
+        user_id: &str,
+    ) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, file_size, mtime_ms FROM note_index WHERE user_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
+            ))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            if let Ok((k, v)) = r {
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn note_index_upsert(&self, user_id: &str, row: &NoteIndexRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tags_json = serde_json::to_string(&row.tags).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO note_index (user_id, rel_path, note_id, title, folder, tags_json, updated_at, thumbnail, file_size, mtime_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(user_id, rel_path) DO UPDATE SET
+                 note_id = excluded.note_id,
+                 title = excluded.title,
+                 folder = excluded.folder,
+                 tags_json = excluded.tags_json,
+                 updated_at = excluded.updated_at,
+                 thumbnail = excluded.thumbnail,
+                 file_size = excluded.file_size,
+                 mtime_ms = excluded.mtime_ms",
+            params![
+                user_id,
+                row.rel_path,
+                row.note_id,
+                row.title,
+                row.folder,
+                tags_json,
+                row.updated_at,
+                row.thumbnail,
+                row.file_size,
+                row.mtime_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn note_index_upsert_many(&self, user_id: &str, rows: &[NoteIndexRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO note_index (user_id, rel_path, note_id, title, folder, tags_json, updated_at, thumbnail, file_size, mtime_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(user_id, rel_path) DO UPDATE SET
+                     note_id = excluded.note_id,
+                     title = excluded.title,
+                     folder = excluded.folder,
+                     tags_json = excluded.tags_json,
+                     updated_at = excluded.updated_at,
+                     thumbnail = excluded.thumbnail,
+                     file_size = excluded.file_size,
+                     mtime_ms = excluded.mtime_ms",
+            )?;
+            for row in rows {
+                let tags_json =
+                    serde_json::to_string(&row.tags).unwrap_or_else(|_| "[]".to_string());
+                stmt.execute(params![
+                    user_id,
+                    row.rel_path,
+                    row.note_id,
+                    row.title,
+                    row.folder,
+                    tags_json,
+                    row.updated_at,
+                    row.thumbnail,
+                    row.file_size,
+                    row.mtime_ms
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn note_index_remove(&self, user_id: &str, rel_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM note_index WHERE user_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3)",
+            params![user_id, rel_path, format!("{}/%", rel_path.trim_end_matches('/'))],
+        )?;
+        Ok(())
+    }
+
+    pub fn note_index_remove_many(&self, user_id: &str, rel_paths: &[String]) -> Result<()> {
+        if rel_paths.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM note_index WHERE user_id = ?1 AND rel_path = ?2",
+            )?;
+            for p in rel_paths {
+                stmt.execute(params![user_id, p])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn note_index_list(&self, user_id: &str) -> Result<Vec<NoteIndexRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, note_id, title, folder, tags_json, updated_at, thumbnail, file_size, mtime_ms
+             FROM note_index
+             WHERE user_id = ?1
+             ORDER BY mtime_ms DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| {
+            let tags_json: String = r.get(4)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            Ok(NoteIndexRow {
+                rel_path: r.get(0)?,
+                note_id: r.get(1)?,
+                title: r.get(2)?,
+                folder: r.get(3)?,
+                tags,
+                updated_at: r.get(5)?,
+                thumbnail: r.get(6)?,
+                file_size: r.get(7)?,
+                mtime_ms: r.get(8)?,
+            })
+        })?;
+        // Deduplicate by note_id (latest mtime_ms wins), then sort by updated_at DESC
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for r in rows.filter_map(|r| r.ok()) {
+            if seen.insert(r.note_id.clone()) {
+                out.push(r);
+            }
+        }
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(out)
+    }
+
+    // --- Runtime App Settings (stored in SQLite for UI-driven config) ---
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_all_settings(&self) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT key, value FROM app_settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    // --- Apache Ranger-style RBAC ---
+
+    pub fn list_rbac_groups(&self) -> Result<Vec<crate::rbac::RbacGroup>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT g.id, g.name, g.description, g.created_at, COUNT(ug.user_id)
+             FROM rbac_groups g
+             LEFT JOIN rbac_user_groups ug ON ug.group_id = g.id
+             GROUP BY g.id
+             ORDER BY g.name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::rbac::RbacGroup {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                created_at: r.get(3)?,
+                member_count: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_rbac_group(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<crate::rbac::RbacGroup> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO rbac_groups (id, name, description, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, description, now],
+        )?;
+        Ok(crate::rbac::RbacGroup {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            member_count: 0,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_rbac_group(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM rbac_groups WHERE id = ?1 AND name NOT IN ('admins', 'users')",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_user_groups(&self, user_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT g.name FROM rbac_groups g
+             JOIN rbac_user_groups ug ON ug.group_id = g.id
+             WHERE ug.user_id = ?1
+             ORDER BY g.name ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_user_groups(&self, user_id: &str, group_names: &[String]) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM rbac_user_groups WHERE user_id = ?1", params![user_id])?;
+        let mut assigned = Vec::new();
+        for gname in group_names {
+            let trimmed = gname.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(gid) = conn
+                .query_row(
+                    "SELECT id FROM rbac_groups WHERE name = ?1",
+                    params![trimmed],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                conn.execute(
+                    "INSERT OR IGNORE INTO rbac_user_groups (user_id, group_id) VALUES (?1, ?2)",
+                    params![user_id, gid],
+                )?;
+                assigned.push(trimmed.to_string());
+            }
+        }
+        Ok(assigned)
+    }
+
+    pub fn list_users_with_groups(&self) -> Result<Vec<(User, Vec<String>)>> {
+        let users = self.list_users()?;
+        let mut out = Vec::with_capacity(users.len());
+        for u in users {
+            let groups = self.get_user_groups(&u.id).unwrap_or_default();
+            out.push((u, groups));
+        }
+        Ok(out)
+    }
+
+    pub fn list_rbac_policies(&self) -> Result<Vec<crate::rbac::RbacPolicy>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, service, resource, effect, users_json, groups_json, perms_json, is_enabled, priority, created_at, updated_at
+             FROM rbac_policies
+             ORDER BY priority DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let users_j: String = r.get(6)?;
+            let groups_j: String = r.get(7)?;
+            let perms_j: String = r.get(8)?;
+            let enabled: i64 = r.get(9)?;
+            Ok(crate::rbac::RbacPolicy {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                service: r.get(3)?,
+                resource: r.get(4)?,
+                effect: r.get(5)?,
+                users: serde_json::from_str(&users_j).unwrap_or_default(),
+                groups: serde_json::from_str(&groups_j).unwrap_or_default(),
+                perms: serde_json::from_str(&perms_j).unwrap_or_default(),
+                is_enabled: enabled != 0,
+                priority: r.get(10)?,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_rbac_policy(&self, policy: &crate::rbac::RbacPolicy) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let users_j = serde_json::to_string(&policy.users)?;
+        let groups_j = serde_json::to_string(&policy.groups)?;
+        let perms_j = serde_json::to_string(&policy.perms)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO rbac_policies
+             (id, name, description, service, resource, effect, users_json, groups_json, perms_json, is_enabled, priority, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                service = excluded.service,
+                resource = excluded.resource,
+                effect = excluded.effect,
+                users_json = excluded.users_json,
+                groups_json = excluded.groups_json,
+                perms_json = excluded.perms_json,
+                is_enabled = excluded.is_enabled,
+                priority = excluded.priority,
+                updated_at = excluded.updated_at",
+            params![
+                policy.id,
+                policy.name,
+                policy.description,
+                policy.service,
+                policy.resource,
+                policy.effect,
+                users_j,
+                groups_j,
+                perms_j,
+                if policy.is_enabled { 1 } else { 0 },
+                policy.priority,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rbac_policy(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute("DELETE FROM rbac_policies WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_rbac_policy_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE rbac_policies SET is_enabled = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, if enabled { 1 } else { 0 }, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn evaluate_rbac(
+        &self,
+        user: &User,
+        service: &str,
+        resource: &str,
+        perm: crate::rbac::RbacPerm,
+    ) -> crate::rbac::RbacEvalResult {
+        let mut groups = self.get_user_groups(&user.id).unwrap_or_default();
+        if groups.is_empty() {
+            if user.role == "admin" {
+                groups.push("admins".to_string());
+            } else {
+                groups.push("users".to_string());
+            }
+        }
+        let policies = self.list_rbac_policies().unwrap_or_default();
+        crate::rbac::evaluate_policies(&user.username, &groups, &policies, service, resource, perm)
+    }
+
+    pub fn log_rbac_audit(
+        &self,
+        user_id: Option<&str>,
+        username: &str,
+        service: &str,
+        resource: &str,
+        perm: &str,
+        decision: &str,
+        policy_name: Option<&str>,
+        detail: &str,
+    ) {
+        let now = Utc::now().to_rfc3339();
+        let id = uuid::Uuid::new_v4().to_string();
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO rbac_audit_logs (id, user_id, username, service, resource, perm, decision, policy_name, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![id, user_id, username, service, resource, perm, decision, policy_name, detail, now],
+            );
+            // Keep audit log bounded (last 1000 rows) for low memory/disk footprint
+            let _ = conn.execute(
+                "DELETE FROM rbac_audit_logs WHERE id IN (
+                    SELECT id FROM rbac_audit_logs ORDER BY created_at DESC LIMIT -1 OFFSET 1000
+                )",
+                [],
+            );
+        }
+    }
+
+    pub fn list_rbac_audit_logs(&self, limit: i64) -> Result<Vec<crate::rbac::RbacAuditLog>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, username, service, resource, perm, decision, policy_name, detail, created_at
+             FROM rbac_audit_logs
+             ORDER BY created_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 500)], |r| {
+            Ok(crate::rbac::RbacAuditLog {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                username: r.get(2)?,
+                service: r.get(3)?,
+                resource: r.get(4)?,
+                perm: r.get(5)?,
+                decision: r.get(6)?,
+                policy_name: r.get(7)?,
+                detail: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteIndexRow {
+    pub rel_path: String,
+    pub note_id: String,
+    pub title: String,
+    pub folder: String,
+    pub tags: Vec<String>,
+    pub updated_at: String,
+    pub thumbnail: Option<String>,
+    pub file_size: i64,
+    pub mtime_ms: i64,
 }

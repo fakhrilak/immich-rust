@@ -4,7 +4,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use tracing::info;
@@ -91,6 +91,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/stats", get(get_stats))
         .route("/api/scan", post(trigger_scan))
         .route("/api/policy/check", get(check_policy_endpoint))
+        // Apache Ranger-style RBAC
+        .route("/api/rbac/me", get(rbac_me))
+        .route("/api/rbac/catalog", get(rbac_catalog))
+        .route("/api/rbac/groups", get(rbac_list_groups).post(rbac_create_group))
+        .route("/api/rbac/groups/:id", delete(rbac_delete_group))
+        .route("/api/rbac/users", get(rbac_list_users))
+        .route("/api/rbac/users/:id/groups", put(rbac_set_user_groups))
+        .route("/api/rbac/policies", get(rbac_list_policies).post(rbac_create_policy))
+        .route(
+            "/api/rbac/policies/:id",
+            put(rbac_update_policy).delete(rbac_delete_policy),
+        )
+        .route("/api/rbac/evaluate", post(rbac_evaluate_endpoint))
+        .route("/api/rbac/audit", get(rbac_list_audit))
+        // UI-driven Storage & Connection Configuration (Local / NFS / S3A)
+        .route(
+            "/api/system/storage",
+            get(system_get_storage).put(system_save_storage),
+        )
+        .route("/api/system/storage/test", post(system_test_storage))
         // iPhone USB Direct Import (copies to ftp/<user>/ -> auto-sorts into Photos/ & Videos/)
         .route("/api/iphone/status", get(crate::iphone::iphone_status))
         .route("/api/iphone/pair", post(crate::iphone::iphone_pair))
@@ -120,6 +140,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/blog/:id", get(serve_blog_post))
         .route("/api/blog", get(api_list_blog_posts))
         .route("/api/blog/notes", get(api_list_integrated_notes))
+        .route("/api/blog/note", get(api_get_integrated_note))
         .route("/api/blog/dav-asset/*path", get(api_get_dav_asset))
         .route(
             "/api/blog/share",
@@ -183,15 +204,25 @@ async fn serve_manifest() -> impl IntoResponse {
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let count = state.db.user_count().unwrap_or(0);
+    let storage_configured = state
+        .db
+        .get_setting("storage_configured")
+        .ok()
+        .flatten()
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or_else(|| state.config.config_file.exists());
+    let cfg = state.runtime_config.read().unwrap().clone();
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "needs_setup": count == 0,
-        "storage_mode": state.config.storage_mode.as_str(),
-        "tls_enabled": state.config.tls_enabled,
-        "enforce_zilog_policies": state.config.enforce_zilog_policies,
-        "zilog_policies_path": state.config.zilog_policies_path.to_string_lossy(),
-        "library_dir": state.config.library_dir_raw
+        "storage_configured": storage_configured,
+        "rbac_enabled": true,
+        "storage_mode": cfg.storage_mode.as_str(),
+        "tls_enabled": cfg.tls_enabled,
+        "enforce_zilog_policies": cfg.enforce_zilog_policies,
+        "zilog_policies_path": cfg.zilog_policies_path.to_string_lossy(),
+        "library_dir": cfg.library_dir_raw
     }))
 }
 
@@ -302,9 +333,19 @@ async fn setup_admin(
         .create_session(&token, &user.id, &expires)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let mut resp = Json(json!({ "user": user, "token": token })).into_response();
+    let mut resp = Json(json!({ "user": user, "token": token, "accessToken": token })).into_response();
     resp.headers_mut()
-        .insert(header::SET_COOKIE, build_session_cookie(&token, 30 * 86400));
+        .append(header::SET_COOKIE, build_session_cookie(&token, 30 * 86400));
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!(
+            "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+            IMMICH_COOKIE_NAME,
+            token,
+            30 * 86400
+        ))
+        .unwrap(),
+    );
     Ok(resp)
 }
 
@@ -1493,50 +1534,219 @@ fn urlencoding_decode_lossy(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[derive(Deserialize)]
+struct NotePathQuery {
+    path: String,
+}
+
+fn file_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn is_zilog_note_md(docs_dir: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(docs_dir) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if first != ".zilog-notes" && first != "zilog-notes" {
+        return false;
+    }
+    if rel.components().any(|c| c.as_os_str() == "_assets") {
+        return false;
+    }
+    path.extension().and_then(|s| s.to_str()) == Some("md")
+}
+
+/// Parse metadata-only for one `.md` file inside `.zilog-notes` and upsert into SQLite `note_index`.
+pub fn index_note_file(
+    db: &crate::db::Database,
+    user_id: &str,
+    docs_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> bool {
+    if !is_zilog_note_md(docs_dir, path) {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let rel = path
+        .strip_prefix(docs_dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let parsed = parse_frontmatter_md(&raw, &rel);
+    let row = crate::db::NoteIndexRow {
+        rel_path: rel,
+        note_id: parsed.id,
+        title: parsed.title,
+        folder: parsed.folder,
+        tags: parsed.tags,
+        updated_at: parsed.updated_at,
+        thumbnail: parsed.thumbnail,
+        file_size: meta.len() as i64,
+        mtime_ms: file_mtime_ms(&meta),
+    };
+    db.note_index_upsert(user_id, &row).is_ok()
+}
+
+/// Smart incremental sync of `.zilog-notes` metadata into SQLite `note_index`.
+/// Compares `(file_size, mtime_ms)` so unchanged `.md` files are NEVER re-read from NFS.
+/// Returns `(added, updated, removed, unchanged)`.
+pub fn reconcile_notes_index(
+    db: &crate::db::Database,
+    cfg: &crate::config::Config,
+    user: &crate::db::User,
+) -> (usize, usize, usize, usize) {
+    let docs_dir = cfg.ftp_user_dir(&user.username, &user.id).join("Documents");
+    let notes_root = if docs_dir.join(".zilog-notes").exists() {
+        docs_dir.join(".zilog-notes")
+    } else if docs_dir.join("zilog-notes").exists() {
+        docs_dir.join("zilog-notes")
+    } else {
+        let _ = db.note_index_remove(&user.id, ".zilog-notes");
+        let _ = db.note_index_remove(&user.id, "zilog-notes");
+        return (0, 0, 0, 0);
+    };
+
+    let snapshot = db.note_index_snapshot(&user.id).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut to_upsert = Vec::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+
+    for entry in walkdir::WalkDir::new(&notes_root)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != "_assets")
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(&docs_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let fsize = meta.len() as i64;
+        let mtime = file_mtime_ms(&meta);
+        seen.insert(rel.clone());
+
+        if let Some(&(old_sz, old_mt)) = snapshot.get(&rel) {
+            if old_sz == fsize && old_mt == mtime {
+                unchanged += 1;
+                continue;
+            }
+            updated += 1;
+        } else {
+            added += 1;
+        }
+
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let parsed = parse_frontmatter_md(&raw, &rel);
+            to_upsert.push(crate::db::NoteIndexRow {
+                rel_path: rel,
+                note_id: parsed.id,
+                title: parsed.title,
+                folder: parsed.folder,
+                tags: parsed.tags,
+                updated_at: parsed.updated_at,
+                thumbnail: parsed.thumbnail,
+                file_size: fsize,
+                mtime_ms: mtime,
+            });
+        }
+    }
+
+    let stale: Vec<String> = snapshot
+        .keys()
+        .filter(|k| !seen.contains(*k))
+        .cloned()
+        .collect();
+    let removed = stale.len();
+
+    let _ = db.note_index_upsert_many(&user.id, &to_upsert);
+    let _ = db.note_index_remove_many(&user.id, &stale);
+    (added, updated, removed, unchanged)
+}
+
 async fn api_list_integrated_notes(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    let docs_dir = crate::webdav::user_dav_root(&state, &user).join("Documents");
-    let notes_root = if docs_dir.join(".zilog-notes").exists() {
-        docs_dir.join(".zilog-notes")
-    } else {
-        docs_dir.join("zilog-notes")
-    };
-
-    let mut notes = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-    if notes_root.exists() {
-        let mut entries: Vec<_> = walkdir::WalkDir::new(&notes_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file() && !e.path().components().any(|c| c.as_os_str() == "_assets") && e.path().extension().and_then(|s| s.to_str()) == Some("md"))
-            .collect();
-
-        // Sort by modification time descending so the latest file for an ID wins
-        entries.sort_by(|a, b| {
-            let meta_a = std::fs::metadata(a.path()).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            let meta_b = std::fs::metadata(b.path()).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            meta_b.cmp(&meta_a)
-        });
-
-        for entry in entries {
-            let path = entry.path();
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let rel = path
-                    .strip_prefix(&docs_dir)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let note = parse_frontmatter_md(&raw, &rel);
-                if seen_ids.insert(note.id.clone()) {
-                    notes.push(note);
-                }
-            }
+    // Fast path: serve metadata directly from SQLite `note_index` (< 10 ms, 0 NFS reads, ~0 RAM)
+    let rows = state.db.note_index_list(&user.id).unwrap_or_default();
+    if rows.is_empty() {
+        let docs_dir = crate::webdav::user_dav_root(&state, &user).join("Documents");
+        if docs_dir.join(".zilog-notes").exists() || docs_dir.join("zilog-notes").exists() {
+            let db = state.db.clone();
+            let cfg = state.config.clone();
+            let u = user.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let (a, up, rem, unch) = reconcile_notes_index(&db, &cfg, &u);
+                    if a + up + rem > 0 {
+                        info!(
+                            "Notes index for {}: {} added, {} updated, {} removed ({} unchanged)",
+                            u.username, a, up, rem, unch
+                        );
+                    }
+                })
+                .await;
+            });
         }
     }
-    notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let notes: Vec<IntegratedNoteItem> = rows
+        .into_iter()
+        .map(|r| IntegratedNoteItem {
+            path: r.rel_path,
+            id: r.note_id,
+            title: r.title,
+            folder: r.folder,
+            tags: r.tags,
+            updated_at: r.updated_at,
+            thumbnail: r.thumbnail,
+            content_html: String::new(),
+        })
+        .collect();
     Json(json!({ "notes": notes }))
+}
+
+async fn api_get_integrated_note(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<NotePathQuery>,
+) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+    let clean = q.path.trim().trim_start_matches('/').replace('\\', "/");
+    if clean.is_empty() || clean.contains("..") {
+        return Err((StatusCode::BAD_REQUEST, "Invalid note path"));
+    }
+    let docs_dir = crate::webdav::user_dav_root(&state, &user).join("Documents");
+    let full = docs_dir.join(&clean);
+    let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(&full))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Read task failed"))?
+        .map_err(|_| (StatusCode::NOT_FOUND, "Note not found"))?;
+    let note = parse_frontmatter_md(&raw, &clean);
+    Ok(Json(json!({ "note": note })))
 }
 
 async fn api_get_dav_asset(
@@ -1738,7 +1948,26 @@ async fn api_list_blog_posts(
         .db
         .list_blog_posts(&user.id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "posts": posts })))
+    // Return lightweight summaries (thumbnail only, no full content_html) so blog list stays fast.
+    let summaries: Vec<serde_json::Value> = posts
+        .into_iter()
+        .map(|p| {
+            let thumb = extract_first_img_src(&p.content_html);
+            json!({
+                "id": p.id,
+                "user_id": p.user_id,
+                "title": p.title,
+                "folder": p.folder,
+                "tags": p.tags,
+                "thumbnail": thumb,
+                "created_at": p.created_at,
+                "expires_at": p.expires_at,
+                "views": p.views,
+                "expired": p.expired,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "posts": summaries })))
 }
 
 async fn api_get_blog_post(
@@ -2012,5 +2241,665 @@ async fn serve_blog_post(
             let body = r##"<div class="card"><h1 class="post-title">Note Not Found</h1><p style="color:#a1a1aa;">The requested shared note does not exist or has been revoked.</p><a class="nav-link" style="display:inline-block;margin-top:12px;" href="/blog">Back to Blog</a></div>"##;
             (StatusCode::NOT_FOUND, Html(blog_shell_html("Not Found", body))).into_response()
         }
+    }
+}
+
+// =====================================================================
+// Apache Ranger-style RBAC & UI Storage Connection Configuration API
+// =====================================================================
+
+fn require_rbac(
+    state: &AppState,
+    user: &crate::db::User,
+    service: &str,
+    resource: &str,
+    perm: crate::rbac::RbacPerm,
+) -> Result<(), (StatusCode, String)> {
+    let res = state.db.evaluate_rbac(user, service, resource, perm);
+    if res.allowed {
+        return Ok(());
+    }
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        service,
+        resource,
+        perm.as_str(),
+        "deny",
+        res.matched_policy.as_deref(),
+        &res.reason,
+    );
+    Err((StatusCode::FORBIDDEN, format!("RBAC denied: {}", res.reason)))
+}
+
+async fn rbac_me(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let mut groups = state.db.get_user_groups(&user.id).unwrap_or_default();
+    if groups.is_empty() {
+        groups.push(if user.role == "admin" { "admins" } else { "users" }.to_string());
+    }
+    let policies = state.db.list_rbac_policies().unwrap_or_default();
+    let mut permissions = serde_json::Map::new();
+    for (svc, res, _desc) in crate::rbac::KNOWN_RESOURCES {
+        let mut allowed_perms = Vec::new();
+        for p in [
+            crate::rbac::RbacPerm::Read,
+            crate::rbac::RbacPerm::Write,
+            crate::rbac::RbacPerm::Delete,
+            crate::rbac::RbacPerm::Execute,
+            crate::rbac::RbacPerm::Admin,
+        ] {
+            if crate::rbac::evaluate_policies(&user.username, &groups, &policies, svc, res, p).allowed {
+                allowed_perms.push(p.as_str());
+            }
+        }
+        permissions.insert((*res).to_string(), json!(allowed_perms));
+    }
+    Json(json!({
+        "user": user,
+        "groups": groups,
+        "permissions": permissions
+    }))
+}
+
+async fn rbac_catalog(AuthUser(_user): AuthUser) -> impl IntoResponse {
+    let resources: Vec<_> = crate::rbac::KNOWN_RESOURCES
+        .iter()
+        .map(|(svc, res, desc)| json!({ "service": svc, "resource": res, "description": desc }))
+        .collect();
+    Json(json!({
+        "resources": resources,
+        "permissions": crate::rbac::KNOWN_PERMS,
+        "effects": ["allow", "deny"]
+    }))
+}
+
+async fn rbac_list_groups(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Read)?;
+    let groups = state
+        .db
+        .list_rbac_groups()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "groups": groups })))
+}
+
+#[derive(Deserialize)]
+struct CreateGroupReq {
+    name: String,
+    description: Option<String>,
+}
+
+async fn rbac_create_group(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<CreateGroupReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Write)?;
+    let name = req.name.trim().to_ascii_lowercase();
+    if name.len() < 2 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group name must be >=2 chars (a-z, 0-9, -, _)".into(),
+        ));
+    }
+    let id = format!("grp-{}", Uuid::new_v4());
+    let desc = req.description.unwrap_or_default();
+    let group = state
+        .db
+        .create_rbac_group(&id, &name, desc.trim())
+        .map_err(|e| (StatusCode::CONFLICT, format!("Could not create group: {}", e)))?;
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        "system",
+        "system:rbac",
+        "write",
+        "allow",
+        None,
+        &format!("Created group '{}'", name),
+    );
+    Ok((StatusCode::CREATED, Json(json!({ "group": group }))))
+}
+
+async fn rbac_delete_group(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Delete)?;
+    let deleted = state
+        .db
+        .delete_rbac_group(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !deleted {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group not found or is a built-in protected group (admins/users)".into(),
+        ));
+    }
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        "system",
+        "system:rbac",
+        "delete",
+        "allow",
+        None,
+        &format!("Deleted group '{}'", id),
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn rbac_list_users(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Read)?;
+    let rows = state
+        .db
+        .list_users_with_groups()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let users: Vec<_> = rows
+        .into_iter()
+        .map(|(u, groups)| json!({
+            "id": u.id,
+            "username": u.username,
+            "role": u.role,
+            "created_at": u.created_at,
+            "groups": groups
+        }))
+        .collect();
+    Ok(Json(json!({ "users": users })))
+}
+
+#[derive(Deserialize)]
+struct SetUserGroupsReq {
+    groups: Vec<String>,
+}
+
+async fn rbac_set_user_groups(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(target_user_id): Path<String>,
+    Json(req): Json<SetUserGroupsReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Write)?;
+    let assigned = state
+        .db
+        .set_user_groups(&target_user_id, &req.groups)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        "system",
+        "system:rbac",
+        "write",
+        "allow",
+        None,
+        &format!("Updated groups for user {} -> {:?}", target_user_id, assigned),
+    );
+    Ok(Json(json!({ "ok": true, "user_id": target_user_id, "groups": assigned })))
+}
+
+async fn rbac_list_policies(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Read)?;
+    let policies = state
+        .db
+        .list_rbac_policies()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "policies": policies })))
+}
+
+#[derive(Deserialize)]
+struct PolicyUpsertReq {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_star")]
+    service: String,
+    resource: String,
+    effect: String,
+    #[serde(default)]
+    users: Vec<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    perms: Vec<String>,
+    #[serde(default = "default_true")]
+    is_enabled: bool,
+    #[serde(default = "default_priority")]
+    priority: i32,
+}
+
+fn default_star() -> String { "*".to_string() }
+fn default_true() -> bool { true }
+fn default_priority() -> i32 { 100 }
+
+fn validate_policy_req(req: &PolicyUpsertReq) -> Result<(), (StatusCode, String)> {
+    if req.name.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Policy name is required".into()));
+    }
+    if req.resource.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Resource pattern is required".into()));
+    }
+    if crate::rbac::RbacEffect::parse(&req.effect).is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Effect must be 'allow' or 'deny'".into()));
+    }
+    if req.perms.is_empty() || req.perms.iter().any(|p| crate::rbac::RbacPerm::parse(p).is_none()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "At least one valid permission required (read, write, delete, execute, admin)".into(),
+        ));
+    }
+    if req.users.is_empty() && req.groups.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Specify at least one user or group (or '*')".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn rbac_create_policy(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PolicyUpsertReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Write)?;
+    validate_policy_req(&req)?;
+    let now = Utc::now().to_rfc3339();
+    let policy = crate::rbac::RbacPolicy {
+        id: format!("pol-{}", Uuid::new_v4()),
+        name: req.name.trim().to_string(),
+        description: req.description.trim().to_string(),
+        service: req.service.trim().to_string(),
+        resource: req.resource.trim().to_string(),
+        effect: req.effect.trim().to_ascii_lowercase(),
+        users: req.users.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        groups: req.groups.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        perms: req.perms.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect(),
+        is_enabled: req.is_enabled,
+        priority: req.priority,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    state
+        .db
+        .upsert_rbac_policy(&policy)
+        .map_err(|e| (StatusCode::CONFLICT, format!("Could not save policy: {}", e)))?;
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        "system",
+        "system:rbac",
+        "write",
+        "allow",
+        Some(&policy.name),
+        &format!("Created {} policy '{}' on {}", policy.effect, policy.name, policy.resource),
+    );
+    Ok((StatusCode::CREATED, Json(json!({ "policy": policy }))))
+}
+
+async fn rbac_update_policy(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PolicyUpsertReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Write)?;
+    validate_policy_req(&req)?;
+    let now = Utc::now().to_rfc3339();
+    let policy = crate::rbac::RbacPolicy {
+        id: id.clone(),
+        name: req.name.trim().to_string(),
+        description: req.description.trim().to_string(),
+        service: req.service.trim().to_string(),
+        resource: req.resource.trim().to_string(),
+        effect: req.effect.trim().to_ascii_lowercase(),
+        users: req.users.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        groups: req.groups.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        perms: req.perms.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect(),
+        is_enabled: req.is_enabled,
+        priority: req.priority,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    state
+        .db
+        .upsert_rbac_policy(&policy)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        "system",
+        "system:rbac",
+        "write",
+        "allow",
+        Some(&policy.name),
+        &format!("Updated {} policy '{}' on {}", policy.effect, policy.name, policy.resource),
+    );
+    Ok(Json(json!({ "policy": policy })))
+}
+
+async fn rbac_delete_policy(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Delete)?;
+    let deleted = state
+        .db
+        .delete_rbac_policy(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !deleted {
+        return Err((StatusCode::NOT_FOUND, "Policy not found".into()));
+    }
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        "system",
+        "system:rbac",
+        "delete",
+        "allow",
+        None,
+        &format!("Deleted policy '{}'", id),
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RbacEvalReq {
+    username: String,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    service: Option<String>,
+    resource: String,
+    perm: String,
+}
+
+async fn rbac_evaluate_endpoint(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<RbacEvalReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:rbac", crate::rbac::RbacPerm::Read)?;
+    let perm = crate::rbac::RbacPerm::parse(&req.perm)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid permission".into()))?;
+    let service = req
+        .service
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::rbac::default_service_for_resource(&req.resource));
+    let mut groups = req.groups;
+    if groups.is_empty() {
+        if let Ok(users) = state.db.list_users() {
+            if let Some(u) = users.iter().find(|u| u.username == req.username.trim()) {
+                groups = state.db.get_user_groups(&u.id).unwrap_or_default();
+            }
+        }
+    }
+    let policies = state.db.list_rbac_policies().unwrap_or_default();
+    let result = crate::rbac::evaluate_policies(
+        req.username.trim(),
+        &groups,
+        &policies,
+        service,
+        req.resource.trim(),
+        perm,
+    );
+    Ok(Json(json!({
+        "username": req.username.trim(),
+        "groups": groups,
+        "service": service,
+        "resource": req.resource.trim(),
+        "perm": perm.as_str(),
+        "result": result
+    })))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    limit: Option<i64>,
+}
+
+async fn rbac_list_audit(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<AuditQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:audit", crate::rbac::RbacPerm::Read)?;
+    let logs = state
+        .db
+        .list_rbac_audit_logs(q.limit.unwrap_or(100))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "logs": logs })))
+}
+
+// --- Storage & Connection Configuration (Local / NFS / S3A) ---
+
+fn storage_config_json(state: &AppState, cfg: &crate::config::Config) -> serde_json::Value {
+    let storage_configured = state
+        .db
+        .get_setting("storage_configured")
+        .ok()
+        .flatten()
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or_else(|| cfg.config_file.exists());
+    let has_db_override = state
+        .db
+        .get_setting("storage_mode")
+        .ok()
+        .flatten()
+        .is_some();
+    json!({
+        "storage_configured": storage_configured,
+        "config_source": if has_db_override { "database" } else if cfg.config_file.exists() { "file" } else { "default" },
+        "storage_mode": cfg.storage_mode.as_str(),
+        "nfs_server": cfg.nfs_server.clone().unwrap_or_default(),
+        "nfs_mount_point": cfg.nfs_mount_point.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "nfs_options": cfg.nfs_options,
+        "s3_endpoint": cfg.s3_endpoint,
+        "s3_region": cfg.s3_region,
+        "s3_bucket": cfg.s3_bucket,
+        "s3_access_key": cfg.s3_access_key,
+        "s3_secret_key": "",
+        "s3_secret_key_set": !cfg.s3_secret_key.is_empty(),
+        "s3_force_path_style": cfg.s3_force_path_style,
+        "library_dir": cfg.library_dir_raw,
+        "uploads_dir": cfg.uploads_dir_raw,
+        "thumbs_dir": cfg.thumbs_dir_raw,
+        "ftp_dir": cfg.ftp_dir_raw,
+        "encoded_video_dir": cfg.encoded_video_dir_raw,
+        "enforce_zilog_policies": cfg.enforce_zilog_policies,
+        "zilog_policies_path": cfg.zilog_policies_path.to_string_lossy(),
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct StorageConfigReq {
+    storage_mode: Option<String>,
+    nfs_server: Option<String>,
+    nfs_mount_point: Option<String>,
+    nfs_options: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_region: Option<String>,
+    s3_bucket: Option<String>,
+    s3_access_key: Option<String>,
+    s3_secret_key: Option<String>,
+    s3_force_path_style: Option<bool>,
+    library_dir: Option<String>,
+    uploads_dir: Option<String>,
+    thumbs_dir: Option<String>,
+    ftp_dir: Option<String>,
+    encoded_video_dir: Option<String>,
+    enforce_zilog_policies: Option<bool>,
+    zilog_policies_path: Option<String>,
+}
+
+fn build_candidate_config(base: &crate::config::Config, req: &StorageConfigReq) -> crate::config::Config {
+    let mut map = std::collections::HashMap::new();
+    if let Some(ref v) = req.storage_mode { map.insert("storage_mode".into(), v.clone()); }
+    if let Some(ref v) = req.nfs_server { map.insert("nfs_server".into(), v.clone()); }
+    if let Some(ref v) = req.nfs_mount_point { map.insert("nfs_mount_point".into(), v.clone()); }
+    if let Some(ref v) = req.nfs_options { map.insert("nfs_options".into(), v.clone()); }
+    if let Some(ref v) = req.s3_endpoint { map.insert("s3_endpoint".into(), v.clone()); }
+    if let Some(ref v) = req.s3_region { map.insert("s3_region".into(), v.clone()); }
+    if let Some(ref v) = req.s3_bucket { map.insert("s3_bucket".into(), v.clone()); }
+    if let Some(ref v) = req.s3_access_key { map.insert("s3_access_key".into(), v.clone()); }
+    if let Some(ref v) = req.s3_secret_key {
+        if !v.is_empty() {
+            map.insert("s3_secret_key".into(), v.clone());
+        }
+    }
+    if let Some(v) = req.s3_force_path_style {
+        map.insert("s3_force_path_style".into(), if v { "true" } else { "false" }.into());
+    }
+    if let Some(ref v) = req.library_dir { map.insert("library_dir".into(), v.clone()); }
+    if let Some(ref v) = req.uploads_dir { map.insert("uploads_dir".into(), v.clone()); }
+    if let Some(ref v) = req.thumbs_dir { map.insert("thumbs_dir".into(), v.clone()); }
+    if let Some(ref v) = req.ftp_dir { map.insert("ftp_dir".into(), v.clone()); }
+    if let Some(ref v) = req.encoded_video_dir { map.insert("encoded_video_dir".into(), v.clone()); }
+    if let Some(v) = req.enforce_zilog_policies {
+        map.insert("enforce_zilog_policies".into(), if v { "true" } else { "false" }.into());
+    }
+    if let Some(ref v) = req.zilog_policies_path { map.insert("zilog_policies_path".into(), v.clone()); }
+    let mut cfg = base.clone();
+    cfg.apply_settings_map(&map);
+    cfg
+}
+
+async fn system_get_storage(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:storage", crate::rbac::RbacPerm::Read)?;
+    let cfg = state.runtime_config.read().unwrap().clone();
+    Ok(Json(storage_config_json(&state, &cfg)))
+}
+
+async fn system_save_storage(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<StorageConfigReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:storage", crate::rbac::RbacPerm::Write)?;
+
+    let prev = state.runtime_config.read().unwrap().clone();
+    let mode_str = req
+        .storage_mode
+        .as_deref()
+        .unwrap_or_else(|| prev.storage_mode.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(mode_str.as_str(), "local" | "nfs" | "s3" | "s3a") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "storage_mode must be 'local', 'nfs', or 's3a'".into(),
+        ));
+    }
+
+    let next_cfg = build_candidate_config(&prev, &req);
+    let restart_required = prev.storage_mode != next_cfg.storage_mode
+        || prev.uploads_dir_raw != next_cfg.uploads_dir_raw
+        || prev.s3_endpoint != next_cfg.s3_endpoint
+        || prev.s3_bucket != next_cfg.s3_bucket
+        || prev.nfs_server != next_cfg.nfs_server
+        || prev.nfs_mount_point != next_cfg.nfs_mount_point;
+
+    // Persist into SQLite app_settings
+    let _ = state.db.set_setting("storage_mode", next_cfg.storage_mode.as_str());
+    let _ = state.db.set_setting("nfs_server", next_cfg.nfs_server.as_deref().unwrap_or(""));
+    let _ = state.db.set_setting(
+        "nfs_mount_point",
+        &next_cfg
+            .nfs_mount_point
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    );
+    let _ = state.db.set_setting("nfs_options", &next_cfg.nfs_options);
+    let _ = state.db.set_setting("s3_endpoint", &next_cfg.s3_endpoint);
+    let _ = state.db.set_setting("s3_region", &next_cfg.s3_region);
+    let _ = state.db.set_setting("s3_bucket", &next_cfg.s3_bucket);
+    let _ = state.db.set_setting("s3_access_key", &next_cfg.s3_access_key);
+    if let Some(ref sk) = req.s3_secret_key {
+        if !sk.is_empty() {
+            let _ = state.db.set_setting("s3_secret_key", sk);
+        }
+    }
+    let _ = state.db.set_setting(
+        "s3_force_path_style",
+        if next_cfg.s3_force_path_style { "true" } else { "false" },
+    );
+    let _ = state.db.set_setting("library_dir", &next_cfg.library_dir_raw);
+    let _ = state.db.set_setting("uploads_dir", &next_cfg.uploads_dir_raw);
+    let _ = state.db.set_setting("thumbs_dir", &next_cfg.thumbs_dir_raw);
+    let _ = state.db.set_setting("ftp_dir", &next_cfg.ftp_dir_raw);
+    let _ = state.db.set_setting("encoded_video_dir", &next_cfg.encoded_video_dir_raw);
+    let _ = state.db.set_setting(
+        "enforce_zilog_policies",
+        if next_cfg.enforce_zilog_policies { "true" } else { "false" },
+    );
+    let _ = state.db.set_setting(
+        "zilog_policies_path",
+        &next_cfg.zilog_policies_path.to_string_lossy(),
+    );
+    let _ = state.db.set_setting("storage_configured", "true");
+
+    // Update live runtime config snapshot
+    if let Ok(mut guard) = state.runtime_config.write() {
+        *guard = next_cfg.clone();
+    }
+
+    state.db.log_rbac_audit(
+        Some(&user.id),
+        &user.username,
+        "system",
+        "system:storage",
+        "write",
+        "allow",
+        None,
+        &format!(
+            "Saved storage config (mode={}, restart_required={})",
+            next_cfg.storage_mode.as_str(),
+            restart_required
+        ),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "restart_required": restart_required,
+        "message": if restart_required {
+            "Configuration saved to database. Restart immich-rs to switch active storage workers."
+        } else {
+            "Configuration saved to database."
+        },
+        "config": storage_config_json(&state, &next_cfg)
+    })))
+}
+
+async fn system_test_storage(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<StorageConfigReq>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_rbac(&state, &user, "system", "system:storage", crate::rbac::RbacPerm::Execute)?;
+    let base = state.runtime_config.read().unwrap().clone();
+    let candidate = build_candidate_config(&base, &req);
+    let res = tokio::task::spawn_blocking(move || crate::storage::test_storage_connection(&candidate))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    match res {
+        Ok(msg) => Ok(Json(json!({ "ok": true, "message": msg }))),
+        Err(e) => Ok(Json(json!({ "ok": false, "message": e.to_string() }))),
     }
 }

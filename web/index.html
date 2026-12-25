@@ -374,6 +374,222 @@
                 <ul id="users-list" class="users-list"></ul>
               </div>
             </div>
+
+            <!-- UI Storage & Connection Config (RBAC: system:storage) -->
+            <div id="storage-config-panel" class="hidden" style="margin-top:18px;">
+              <div class="console-card">
+                <div class="console-head">
+                  <div class="console-title-wrap">
+                    <div class="console-icon">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+                    </div>
+                    <div>
+                      <div class="console-title">Storage &amp; Connection</div>
+                      <p class="console-sub">Pilih backend penyimpanan &amp; uji konektivitas langsung dari UI — tersimpan aman di SQLite.</p>
+                    </div>
+                  </div>
+                  <span id="sc-source-badge" class="source-pill">source: -</span>
+                </div>
+
+                <form id="storage-config-form">
+                  <select id="sc-mode" class="hidden" aria-hidden="true">
+                    <option value="local">Local Disk</option>
+                    <option value="nfs">NFS Mount</option>
+                    <option value="s3a">S3 / S3A Object Storage</option>
+                  </select>
+
+                  <div class="console-section-label">Pilih Backend Penyimpanan</div>
+                  <div class="mode-cards">
+                    <button type="button" class="mode-card" data-sc-mode="local">
+                      <div class="mode-card-icon">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
+                      </div>
+                      <div>
+                        <div class="mode-card-title">Local Disk</div>
+                        <div class="mode-card-desc">Penyimpanan cepat di disk lokal / SD card untuk setup awal.</div>
+                      </div>
+                    </button>
+                    <button type="button" class="mode-card" data-sc-mode="nfs">
+                      <div class="mode-card-icon">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+                      </div>
+                      <div>
+                        <div class="mode-card-title">Zilog-FS NFS</div>
+                        <div class="mode-card-desc">Mount jaringan terdistribusi langsung ke <code>/mnt/zilog-fs</code>.</div>
+                      </div>
+                    </button>
+                    <button type="button" class="mode-card" data-sc-mode="s3a">
+                      <div class="mode-card-icon">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+                      </div>
+                      <div>
+                        <div class="mode-card-title">S3 / S3A Object</div>
+                        <div class="mode-card-desc">Bucket object storage dengan autentikasi SigV4.</div>
+                      </div>
+                    </button>
+                  </div>
+
+                  <div class="console-section-label">Directory Paths</div>
+                  <div class="console-grid">
+                    <label class="console-field">
+                      <span>Library Dir</span>
+                      <input id="sc-library-dir" type="text" placeholder="/mnt/zilog-fs/immich-rs/library" />
+                    </label>
+                    <label class="console-field">
+                      <span>Uploads Dir</span>
+                      <input id="sc-uploads-dir" type="text" placeholder="/mnt/zilog-fs/immich-rs/uploads" />
+                    </label>
+                    <label class="console-field">
+                      <span>Thumbs Dir</span>
+                      <input id="sc-thumbs-dir" type="text" placeholder="/mnt/zilog-fs/immich-rs/thumbs" />
+                    </label>
+                    <label class="console-field">
+                      <span>FTP / WebDAV Dir</span>
+                      <input id="sc-ftp-dir" type="text" placeholder="/mnt/zilog-fs/immich-rs/ftp" />
+                    </label>
+                  </div>
+
+                  <div id="sc-nfs-fields" class="hidden console-divider">
+                    <div class="console-section-label">NFS Connection Settings</div>
+                    <div class="console-grid">
+                      <label class="console-field">
+                        <span>NFS Server</span>
+                        <input id="sc-nfs-server" type="text" placeholder="127.0.0.1:/" />
+                      </label>
+                      <label class="console-field">
+                        <span>NFS Mount Point</span>
+                        <input id="sc-nfs-mount" type="text" placeholder="/mnt/zilog-fs" />
+                      </label>
+                      <label class="console-field">
+                        <span>NFS Options</span>
+                        <input id="sc-nfs-options" type="text" placeholder="rw,noatime,vers=3,soft,nolock" />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div id="sc-s3-fields" class="hidden console-divider">
+                    <div class="console-section-label">S3 / S3A Object Credentials</div>
+                    <div class="console-grid">
+                      <label class="console-field">
+                        <span>S3 Endpoint</span>
+                        <input id="sc-s3-endpoint" type="text" placeholder="http://127.0.0.1:9000" />
+                      </label>
+                      <label class="console-field">
+                        <span>S3 Region</span>
+                        <input id="sc-s3-region" type="text" placeholder="us-east-1" />
+                      </label>
+                      <label class="console-field">
+                        <span>S3 Bucket</span>
+                        <input id="sc-s3-bucket" type="text" placeholder="immich-rs" />
+                      </label>
+                      <label class="console-field">
+                        <span>Access Key</span>
+                        <input id="sc-s3-ak" type="text" placeholder="access key" />
+                      </label>
+                      <label class="console-field">
+                        <span>Secret Key <span id="sc-s3-sk-hint" style="color:#4ade80;"></span></span>
+                        <input id="sc-s3-sk" type="password" placeholder="kosongkan untuk mempertahankan" />
+                      </label>
+                      <label style="display:flex;align-items:center;gap:9px;font-size:0.84rem;padding-top:20px;cursor:pointer;">
+                        <input id="sc-s3-pathstyle" type="checkbox" checked style="width:16px;height:16px;accent-color:#4f46e5;" />
+                        <span>Force Path Style</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="console-actions">
+                    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                      <button id="sc-test-btn" type="button" class="btn-ghost" style="border:1px solid rgba(255,255,255,0.14);padding:10px 16px;">Test Connection</button>
+                      <button id="sc-save-btn" type="submit" class="btn-gradient">Save &amp; Apply</button>
+                    </div>
+                    <span id="sc-status-msg" class="console-status muted">Siap untuk konfigurasi</span>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <!-- Apache Ranger-style RBAC Panel (RBAC: system:rbac) -->
+            <div id="rbac-admin-panel" class="hidden" style="margin-top:18px;">
+              <div class="console-card ranger-accent">
+                <div class="console-head">
+                  <div class="console-title-wrap">
+                    <div class="console-icon ranger">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+                    </div>
+                    <div>
+                      <div class="console-title">Apache Ranger RBAC</div>
+                      <p class="console-sub"><strong>DENY</strong> selalu mengalahkan <strong>ALLOW</strong> · <strong>Default-Deny</strong> bila tidak ada policy Allow.</p>
+                    </div>
+                  </div>
+                  <div class="seg-tabs">
+                    <button type="button" class="seg-tab active" data-rbac-tab="policies">Policies</button>
+                    <button type="button" class="seg-tab" data-rbac-tab="groups">Groups &amp; Users</button>
+                    <button type="button" class="seg-tab" data-rbac-tab="simulator">Simulator</button>
+                    <button type="button" class="seg-tab" data-rbac-tab="audit">Audit Log</button>
+                  </div>
+                </div>
+
+                <!-- Tab: Policies -->
+                <div id="rbac-tab-policies">
+                  <form id="rbac-policy-form" class="policy-composer">
+                    <div class="console-section-label">Tambah Policy Baru</div>
+                    <div class="console-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));">
+                      <input id="rp-name" class="console-input" type="text" placeholder="Policy name" required />
+                      <input id="rp-service" class="console-input" type="text" value="system" placeholder="service (system/*)" />
+                      <input id="rp-resource" class="console-input" type="text" placeholder="resource (e.g. system:storage)" required />
+                      <select id="rp-effect" class="console-input">
+                        <option value="allow">ALLOW</option>
+                        <option value="deny">DENY</option>
+                      </select>
+                      <input id="rp-users" class="console-input" type="text" placeholder="users (alice, bob)" />
+                      <input id="rp-groups" class="console-input" type="text" placeholder="groups (users, admins)" />
+                      <input id="rp-perms" class="console-input" type="text" value="read" placeholder="read,write,delete,execute,admin" />
+                      <button type="submit" class="btn-gradient">+ Add Policy</button>
+                    </div>
+                  </form>
+                  <div id="rbac-policies-list" style="display:grid;gap:9px;"></div>
+                </div>
+
+                <!-- Tab: Groups & Users -->
+                <div id="rbac-tab-groups" class="hidden">
+                  <form id="rbac-group-form" class="policy-composer">
+                    <div class="console-section-label">Buat Group Baru</div>
+                    <div class="console-grid" style="grid-template-columns:1fr 1.6fr auto;align-items:center;">
+                      <input id="rg-name" class="console-input" type="text" placeholder="Group name (e.g. storage-ops)" required />
+                      <input id="rg-desc" class="console-input" type="text" placeholder="Deskripsi group" />
+                      <button type="submit" class="btn-gradient">+ Create Group</button>
+                    </div>
+                  </form>
+                  <div id="rbac-groups-list" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;"></div>
+                  <div id="rbac-users-groups-list" style="display:grid;gap:8px;"></div>
+                </div>
+
+                <!-- Tab: Simulator -->
+                <div id="rbac-tab-simulator" class="hidden">
+                  <form id="rbac-sim-form" class="policy-composer">
+                    <div class="console-section-label">Uji Evaluasi Policy (Dry Run)</div>
+                    <div class="console-grid" style="grid-template-columns:1fr 1.4fr 0.8fr auto;align-items:center;">
+                      <input id="rs-user" class="console-input" type="text" placeholder="username (e.g. alice)" required />
+                      <input id="rs-resource" class="console-input" type="text" value="system:storage" placeholder="resource" required />
+                      <select id="rs-perm" class="console-input">
+                        <option value="read">read</option>
+                        <option value="write">write</option>
+                        <option value="delete">delete</option>
+                        <option value="execute">execute</option>
+                        <option value="admin">admin</option>
+                      </select>
+                      <button type="submit" class="btn-gradient">Evaluate</button>
+                    </div>
+                  </form>
+                  <div id="rbac-sim-result" class="muted" style="font-size:0.86rem;">Masukkan username &amp; resource untuk menguji keputusan policy Ranger.</div>
+                </div>
+
+                <!-- Tab: Audit Log -->
+                <div id="rbac-tab-audit" class="hidden">
+                  <div id="rbac-audit-list" style="display:grid;gap:7px;max-height:360px;overflow:auto;font-size:0.8rem;"></div>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </main>

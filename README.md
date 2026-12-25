@@ -58,3 +58,31 @@ sudo cp immich-rs.service /etc/systemd/system/immich-rs.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now immich-rs
 ```
+
+## First-Start Auto-DB, UI Storage Config & Apache Ranger RBAC
+- On first start (even without `/etc/immich-rs/config.conf`), `immich-rs` automatically creates `IMMICH_RS_DATA_DIR` and `immich.db`, seeds the default Apache Ranger RBAC groups (`admins`, `users`) and policies (`default-admins-all`, `default-users-media`, `default-users-notes`, `default-users-storage`), and exposes setup at `http://<host>:2283` (`needs_setup: true`, `storage_configured: false`).
+- After creating the admin account (or signing in while `storage_configured == false`), the UI automatically opens **System** (`/library`) with:
+  - **Storage & Connection** (`local`, `nfs`, `s3a`) — includes **Test Connection** (`POST /api/system/storage/test`) and **Save & Apply** (`PUT /api/system/storage`) persisted in SQLite `app_settings` (`s3_secret_key` is masked on `GET`).
+  - **Apache Ranger RBAC** (*Policies*, *Groups & Users*, *Simulator*, *Audit Log*) — explicit `DENY` always overrides `ALLOW` (even for `admins`), and default-deny applies when no `ALLOW` rule matches.
+- Integration test: `tests/test_09_rbac_and_storage_ui.sh` (registered in `tests/run_all.sh`).
+
+## Backup, Clean Reinstall & Restore Script (`scripts/reinstall_clean.sh`)
+Script ini membuat backup SQLite yang WAL-safe (`sqlite3.backup()` + `PRAGMA integrity_check`) dan **tidak pernah menghapus media di `/mnt/zilog-fs`**.
+
+```bash
+# 1. Backup DB & config saja
+/root/immich-rust/scripts/reinstall_clean.sh backup
+
+# 2. Reinstall bersih (auto-backup dulu, lalu generate DB kosong baru + seed RBAC)
+#    a) Tetap pakai config.conf (TLS & port 443 tetap aktif)
+/root/immich-rust/scripts/reinstall_clean.sh reinstall --with-config
+
+#    b) Tanpa config.conf (tes murni first-start di port 2283 & config lewat UI)
+/root/immich-rust/scripts/reinstall_clean.sh reinstall --without-config
+
+# 3. Restore data sebelumnya (otomatis membaca backup terakhir di /var/lib/immich-rs/backups/latest.txt)
+/root/immich-rust/scripts/reinstall_clean.sh restore
+
+#    Atau tentukan folder backup spesifik:
+/root/immich-rust/scripts/reinstall_clean.sh restore /var/lib/immich-rs/backups/backup-YYYYMMDD-HHMMSS
+```

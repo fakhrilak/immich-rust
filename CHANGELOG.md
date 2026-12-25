@@ -3,6 +3,77 @@
 Semua perubahan penting pada `immich-rs` dicatat di file ini.
 Format mengacu pada [Semantic Versioning](https://semver.org/): setiap kali selesai build/perubahan fitur, naikkan versi minor/patch di `Cargo.toml` dan catat ringkasannya di sini.
 
+## [0.3.22] - 2026-12-25
+### Changed (UI/UX)
+- **Redesign panel Storage & Connection dan Apache Ranger RBAC (`web/styles.css`, `web/index.html`, `web/app.js`)**:
+  - Kartu console glassmorphic gelap dengan garis aksen gradasi atas, ikon badge, dan pill indikator `source`.
+  - Pemilih mode storage interaktif berbasis kartu visual (**Local Disk**, **Zilog-FS NFS**, **S3 / S3A Object**) lengkap dengan highlight glow aktif.
+  - Segmented tabs modern untuk **Policies**, **Groups & Users**, **Simulator**, dan **Audit Log**.
+  - Policy card dengan garis status kiri (`ALLOW` hijau / `DENY` merah), chip subjek (`group:*`, `user:*`), chip permission monospace, dan kartu hasil simulator yang jelas.
+
+## [0.3.21] - 2026-12-25
+### Fixed
+- **First-start setup auth & auto-redirect ke panel Storage/RBAC (`web/app.js`, `src/routes.rs`)**:
+  - `POST /api/auth/setup` kini mengembalikan `accessToken` dan memasang cookie `immich_access_token` (selaras dengan `/api/auth/login`).
+  - Frontend (`web/app.js`) kini menyimpan session token ke `localStorage` dan mengirim header `Authorization: Bearer <token>` di samping cookie, sehingga setelah **Create Admin Account** request `/api/rbac/me`, `/api/system/storage`, `/api/stats`, dll. tidak lagi `401 Unauthorized`.
+  - Ketika `storage_configured == false`, setelah setup/login UI otomatis membuka tab **System** (`/library`) agar form **Storage & Connection** dan **Apache Ranger RBAC** langsung terlihat.
+### Added
+- **Script backup / clean reinstall / restore (`scripts/reinstall_clean.sh`)** dan dokumentasi penggunaan di `README.md`:
+  - `backup`: membuat backup WAL-safe `immich.db` (`PRAGMA integrity_check`) + `config.conf` ke `/var/lib/immich-rs/backups/`.
+  - `reinstall [--with-config | --without-config]`: auto-backup lalu reset DB aktif (tanpa menyentuh media `/mnt/zilog-fs`) untuk uji first-start.
+  - `restore [backup_dir]`: mengembalikan `immich.db` & `config.conf` dari backup terakhir atau folder spesifik.
+
+## [0.3.20] - 2026-12-25
+### Added
+- **Apache Ranger-style RBAC engine (`src/rbac.rs`, `src/db.rs`, `src/routes.rs`)**:
+  - Tabel SQLite baru: `rbac_groups`, `rbac_user_groups`, `rbac_policies`, dan `rbac_audit_logs` (bounded 1.000 baris terakhir).
+  - Auto-seed idempotent saat DB dibuat: grup `admins` & `users`, serta default policy (`default-admins-all`, `default-users-media`, `default-users-notes`, `default-users-storage`).
+  - Semantik Apache Ranger penuh: **explicit `deny` selalu mengalahkan `allow`** (bahkan untuk member grup `admins`), wildcard/hierarki resource (`*`, `system:*`, `storage/ftp/*`), dan **default-deny** bila tidak ada policy `allow`.
+  - API lengkap: `/api/rbac/me`, `/api/rbac/catalog`, `/api/rbac/groups`, `/api/rbac/users`, `/api/rbac/users/:id/groups`, `/api/rbac/policies`, `/api/rbac/evaluate` (simulator), dan `/api/rbac/audit`.
+- **First-start auto-DB & UI Storage/Connection Config (`src/config.rs`, `src/storage.rs`, `src/main.rs`, `src/routes.rs`, `web/index.html`, `web/app.js`)**:
+  - Saat start pertama tanpa `/etc/immich-rs/config.conf`, `immich-rs` otomatis membuat `data_dir` dan `immich.db` lengkap dengan skema & seed RBAC.
+  - Tabel SQLite `app_settings` menyimpan konfigurasi storage (`local`, `nfs`, `s3a`) yang bisa diubah langsung dari UI (**System → Storage & Connection**) dengan tombol **Test Connection** (`POST /api/system/storage/test`) dan **Save & Apply** (`PUT /api/system/storage`).
+  - `s3_secret_key` dimasking pada `GET /api/system/storage` (`s3_secret_key_set`).
+  - `/api/health` kini menyertakan `storage_configured` dan `rbac_enabled`.
+- **UI Management di halaman System (`web/index.html`, `web/app.js`)**: panel **Storage & Connection** dan **Apache Ranger RBAC** (Policies, Groups & Users, Simulator, Audit Log) otomatis muncul sesuai izin `/api/rbac/me`.
+- **Test case baru**: `tests/test_09_rbac_and_storage_ui.sh` (terdaftar di `tests/run_all.sh`) + unit test di `src/rbac.rs`.
+
+## [0.3.19] - 2026-12-25
+### Added
+- **Smart SQLite `note_index` & background incremental indexer (`src/db.rs`, `src/routes.rs`, `src/webdav.rs`, `src/main.rs`)**:
+  - Memisahkan metadata note (`title`, `folder`, `tags`, `updated_at`, `thumbnail`, `file_size`, `mtime_ms`) ke tabel SQLite `note_index` tanpa menyimpan `content_html`.
+  - Sinkronisasi WebDAV (`PUT`, `DELETE`, `MOVE`, `COPY`) langsung memperbarui/menghapus baris `.md` terkait di `note_index`.
+  - `reconcile_notes_index()` di background membandingkan `(file_size, mtime_ms)` sehingga file yang tidak berubah tidak dibaca ulang dari NFS, sementara note yang baru/berubah/terhapus terpetakan jelas di log (`added / updated / removed / unchanged`).
+  - `GET /api/blog/notes` kini membaca langsung dari SQLite (`< 10 ms`, `0` pembacaan NFS).
+- **Parallel fetch di frontend Blog (`web/app.js`)**: `/api/blog` dan `/api/blog/notes` dipanggil paralel dengan `Promise.all`.
+
+## [0.3.18] - 2026-12-25
+### Changed / Optimized
+- **Optimisasi memori & kecepatan load Blog (`src/routes.rs`, `web/app.js`)**:
+  - `GET /api/blog/notes` kini berjalan di `spawn_blocking`, melewati folder `_assets/` lewat `filter_entry` (tanpa stat 600+ gambar via NFS), dan **mengembalikan metadata + `thumbnail` saja** (tanpa `content_html` penuh).
+  - `GET /api/blog` juga mengembalikan ringkasan ringan (`thumbnail` saja tanpa `content_html`).
+  - Ditambahkan endpoint lazy-load `GET /api/blog/note?path=<rel_path>` agar isi note hanya dibaca saat tombol **Read Note** diklik.
+  - Frontend menambahkan paginasi **24 note/halaman** (`Load More Notes`), `decoding="async"`, `loading="lazy"`, dan `content-visibility: auto`.
+### Fixed
+- **Klik album tidak lagi lompat ke menu Photos (`web/app.js`)**:
+  - Saat membuka album dari halaman Albums, sidebar tetap menyorot **Albums** dan URL tetap di `/albums` (dengan banner **← Back to Albums**), tidak lagi berubah ke `/` ("Photos").
+
+## [0.3.17] - 2026-12-25
+### Fixed
+- **Immich mobile thumbnail `size=preview` (`src/immich_compat.rs`)**:
+  - Sebelumnya `immich_serve_thumbnail()` mengembalikan file asli (`serve_original()`) ketika mobile meminta `?size=preview`. Hal ini menyebabkan `RemoteImageApi.requestImage` di Immich HP gagal mendekode format asli (mis. `.HEIC` / file besar) meskipun di browser tampil normal (browser memakai `/api/assets/:id/thumb`).
+  - Kini hanya `?size=fullsize` yang mengembalikan file asli; `?size=preview` dan `?size=thumbnail` menyajikan JPEG preview (`image/jpeg`) melalui `serve_thumb()`.
+### Tests
+- Diperluas `tests/test_08_ftp_webdav_notes_and_thumb.sh` untuk memverifikasi `GET /api/assets/:id/thumbnail?size=preview` mengembalikan `image/jpeg` (bukan file asli PNG/HEIC).
+
+## [0.3.16] - 2026-12-25
+### Fixed
+- **FTP `Photos/` & `Videos/` virtual listing tanpa hardlink (`src/db.rs`)**:
+  - Zilog-FS NFSv3 tidak mendukung hardlink (`ln` mengembalikan `EOPNOTSUPP`), sehingga seluruh `sorted_path` bernilai `NULL` dan folder FTP `Photos/` serta `Videos/` tampil kosong / foto tidak bisa dibuka.
+  - Kini `list_folder_entries()` menggunakan `COALESCE(sorted_path, original_path)` untuk menampilkan semua foto & video user, dan `find_folder_entry()` menambahkan fallback langsung ke `original_path` / `filename` agar `LIST`, `MLSD`, `SIZE`, `MDTM`, dan `RETR` bekerja penuh di NFS tanpa extra disk space.
+### Tests
+- Ditambahkan `tests/test_08_ftp_webdav_notes_and_thumb.sh` (thumbnail valid & stale 404, FTP tanpa hardlink, WebDAV Documents CRUD, `.zilog-notes` sync & `/api/blog/notes`, serta isolasi per-user WebDAV).
+
 ## [0.3.15] - 2026-12-24
 ### Added
 - **Deteksi USB disconnect & alarm putus 30 detik (`src/iphone.rs`)**:
