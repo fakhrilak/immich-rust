@@ -41,6 +41,7 @@
       </div>
 
       <nav class="nav-list">
+        <div class="nav-divider nav-divider-first">Explore</div>
         <button class="nav-item active" data-view="timeline">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
           <span>Photos</span>
@@ -48,10 +49,6 @@
         <button class="nav-item" data-view="videos">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
           <span>Videos</span>
-        </button>
-        <button class="nav-item" data-view="sync">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
-          <span>Sync</span>
         </button>
 
         <div class="nav-divider">Library</div>
@@ -68,15 +65,15 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <span>Blog</span>
         </button>
-        <button class="nav-item" data-view="library">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
-          <span>System</span>
-        </button>
       </nav>
 
       <div class="sidebar-footer">
-        <div class="storage-label">Storage</div>
-        <div id="stats-box" class="stats-box muted">Loading...</div>
+        <div class="stats-stack">
+          <div class="stat-line"><span class="stat-key">Photos</span><strong id="stat-photos" class="stat-val">-</strong></div>
+          <div class="stat-line"><span class="stat-key">Videos</span><strong id="stat-videos" class="stat-val">-</strong></div>
+          <div class="stat-line"><span class="stat-key">Storage</span><strong id="stat-size" class="stat-val">-</strong></div>
+          <div id="stats-box" class="hidden"></div>
+        </div>
         <div class="mem-widget">
           <div class="mem-row">
             <span class="storage-label">Memory</span>
@@ -93,9 +90,35 @@
             <span id="temp-badge" class="muted" style="font-size:0.74rem;">-</span>
           </div>
         </div>
-        <div class="user-row">
-          <span id="user-badge" class="user-badge"></span>
-          <button id="logout-btn" class="btn-ghost small">Logout</button>
+
+        <div class="account-menu-wrap">
+          <button id="account-menu-btn" type="button" class="account-pill" aria-expanded="false">
+            <span id="user-avatar-initial" class="account-avatar">A</span>
+            <span class="account-meta">
+              <span id="user-badge" class="account-name">Account</span>
+              <span id="user-role-label" class="account-role">member</span>
+            </span>
+            <svg class="account-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div id="account-dropdown" class="account-dropdown hidden" role="menu">
+            <button type="button" class="dropdown-item" data-dropdown-view="sync">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
+              <span>Sync &amp; Import</span>
+            </button>
+            <button type="button" class="dropdown-item" data-dropdown-view="library">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
+              <span>System &amp; Library</span>
+            </button>
+            <button type="button" class="dropdown-item" data-dropdown-view="settings">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>Settings</span>
+            </button>
+            <div class="dropdown-sep"></div>
+            <button id="logout-btn" type="button" class="dropdown-item danger">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </div>
     </aside>
@@ -123,7 +146,33 @@
             <span class="desktop-only">Upload</span>
             <input id="file-input" type="file" multiple accept="image/*,video/*" hidden />
           </label>
-          <button id="mobile-user-btn" class="avatar-btn mobile-only" aria-label="Account">A</button>
+          <div class="mobile-account-wrap mobile-only">
+            <button id="mobile-user-btn" class="avatar-btn" aria-label="Account" aria-expanded="false">A</button>
+            <div id="mobile-account-dropdown" class="account-dropdown mobile-dropdown hidden" role="menu">
+              <div class="dropdown-user-head">
+                <strong id="mobile-user-name">Account</strong>
+                <span id="mobile-user-role" class="muted" style="font-size:0.72rem;">member</span>
+              </div>
+              <div class="dropdown-sep"></div>
+              <button type="button" class="dropdown-item" data-dropdown-view="sync">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
+                <span>Sync &amp; Import</span>
+              </button>
+              <button type="button" class="dropdown-item" data-dropdown-view="library">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
+                <span>System &amp; Library</span>
+              </button>
+              <button type="button" class="dropdown-item" data-dropdown-view="settings">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                <span>Settings</span>
+              </button>
+              <div class="dropdown-sep"></div>
+              <button id="mobile-logout-btn" type="button" class="dropdown-item danger">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -157,125 +206,127 @@
               <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
             </div>
             <h3>No media found</h3>
-            <p class="muted">Upload photos or videos, or scan your local Raspberry Pi library.</p>
+            <p class="muted">Upload photos or videos, or scan your local library folder.</p>
           </div>
         </section>
 
-        <!-- Sync & Remainder Checker -->
+        <!-- Sync & Import (Manual Sync | USB Sync tabs) -->
         <section id="view-sync" class="view-section hidden">
-          <div class="page-pad">
-            <!-- iPhone USB Direct Import -->
-            <div class="panel" style="margin-bottom:18px;border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:16px 18px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
-                <div>
-                  <h3 style="margin:0;font-size:1.02rem;">iPhone USB Direct Import</h3>
-                  <p class="muted" style="margin:3px 0 0;font-size:0.82rem;">
-                    Colok iPhone via USB → Trust → Import otomatis ke <code>ftp/<span id="iphone-ftp-user">-</span>/</code> (Photos &amp; Videos).
-                  </p>
+          <div class="page-pad sync-page">
+            <div class="sync-head">
+              <div>
+                <h2 class="sync-title">Sync</h2>
+                <p class="muted sync-sub">Account: <strong id="sync-user-label">-</strong></p>
+              </div>
+              <div class="seg-tabs sync-tabs" role="tablist">
+                <button type="button" class="seg-tab active" data-sync-tab="usb" role="tab">USB (iPhone)</button>
+                <button type="button" class="seg-tab" data-sync-tab="manual" role="tab">Manual</button>
+              </div>
+            </div>
+
+            <!-- Tab 1: Manual Sync -->
+            <div id="sync-tab-manual" class="hidden">
+              <div class="sync-minimal-stats">
+                <div class="sync-stat-pill">
+                  <span class="sync-stat-label">On Server</span>
+                  <strong id="sync-cloud-total" class="sync-stat-val">-</strong>
                 </div>
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <span class="muted" style="font-size:0.82rem;">Akun Tujuan:</span>
-                  <span id="iphone-target-user-badge" style="background:rgba(59,130,246,0.18);color:#93c5fd;border:1px solid rgba(59,130,246,0.45);border-radius:999px;padding:4px 12px;font-size:0.82rem;font-weight:700;">-</span>
-                  <button id="iphone-refresh-btn" class="btn-ghost small" type="button">Refresh</button>
+                <div class="sync-stat-pill amber">
+                  <span class="sync-stat-label">Unsynced</span>
+                  <strong id="sync-rem-count" class="sync-stat-val">0</strong>
+                  <span id="sync-rem-size" class="sync-stat-sub">0 B</span>
+                </div>
+                <div class="sync-stat-pill green">
+                  <span class="sync-stat-label">Synced</span>
+                  <strong id="sync-done-count" class="sync-stat-val">0</strong>
                 </div>
               </div>
-              <div id="iphone-devices-box" class="muted" style="font-size:0.84rem;">Memeriksa koneksi iPhone...</div>
-              <div id="iphone-remembered-box" class="hidden" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);"></div>
-              <div id="iphone-job-box" class="hidden" style="margin-top:12px;">
+
+              <div id="sync-scan-progress" class="console-card hidden" style="margin-top:14px;padding:16px 18px;">
                 <div class="upload-bar-top">
-                  <span id="iphone-job-label">Importing...</span>
-                  <span id="iphone-job-pct" class="muted">0%</span>
+                  <span id="sync-scan-label">Checking checksums...</span>
+                  <span id="sync-scan-pct" class="muted">0%</span>
                 </div>
-                <div class="progress-track"><div id="iphone-job-bar" class="progress-fill"></div></div>
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:0.8rem;">
-                  <span id="iphone-job-detail" class="muted"></span>
-                  <button id="iphone-cancel-btn" class="btn-ghost small hidden" type="button">Cancel Import</button>
+                <div class="progress-track"><div id="sync-scan-bar" class="progress-fill"></div></div>
+              </div>
+
+              <div id="sync-toolbar" class="sync-toolbar hidden">
+                <div class="sync-filters">
+                  <button class="filter-pill active" data-sync-filter="unsynced">Unsynced (<span id="f-unsynced">0</span>)</button>
+                  <button class="filter-pill" data-sync-filter="synced">Synced (<span id="f-synced">0</span>)</button>
+                  <button class="filter-pill" data-sync-filter="all">All (<span id="f-all">0</span>)</button>
+                </div>
+                <div class="sync-actions">
+                  <button id="sync-select-all" class="btn-ghost small">Select All</button>
+                  <button id="sync-clear-btn" class="btn-ghost small">Clear</button>
+                  <button id="sync-start-btn" class="btn-primary small">Sync Selected (0)</button>
+                </div>
+              </div>
+
+              <div id="sync-list" class="sync-list"></div>
+
+              <div id="sync-empty" class="sync-empty-card">
+                <div class="empty-icon">
+                  <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
+                </div>
+                <h3>Manual Media Sync</h3>
+                <p class="muted">Pick photos or videos to check locally via SHA-1. Already-synced items are skipped automatically.</p>
+                <label class="btn-gradient sync-pick-btn">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  <span>Select Media</span>
+                  <input id="sync-file-input" type="file" multiple accept="image/*,video/*" hidden />
+                </label>
+              </div>
+            </div>
+
+            <!-- Tab 2: USB Sync (iPhone) — default active tab -->
+            <div id="sync-tab-usb">
+              <div class="console-card sync-usb-card">
+                <div class="sync-usb-head">
+                  <div>
+                    <div class="console-title" style="font-size:1rem;">iPhone USB</div>
+                    <div class="muted" style="font-size:0.79rem;margin-top:3px;">
+                      Target: <code id="iphone-ftp-user">-</code>
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    <span id="iphone-target-user-badge" class="source-pill">-</span>
+                    <button id="iphone-refresh-btn" class="btn-ghost small" type="button" style="border:1px solid rgba(255,255,255,0.12);">Refresh</button>
+                  </div>
+                </div>
+                <div id="iphone-devices-box" class="sync-usb-body muted">Checking USB devices...</div>
+                <div id="iphone-remembered-box" class="hidden sync-usb-remembered"></div>
+                <div id="iphone-job-box" class="hidden sync-usb-job">
+                  <div class="upload-bar-top">
+                    <span id="iphone-job-label">Importing...</span>
+                    <span id="iphone-job-pct" class="muted">0%</span>
+                  </div>
+                  <div class="progress-track"><div id="iphone-job-bar" class="progress-fill"></div></div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:0.78rem;">
+                    <span id="iphone-job-detail" class="muted"></span>
+                    <button id="iphone-cancel-btn" class="btn-ghost small hidden" type="button">Cancel</button>
+                  </div>
                 </div>
               </div>
             </div>
 
             <!-- iPhone Sync Confirmation Modal -->
             <div id="iphone-confirm-modal" class="hidden" style="position:fixed;inset:0;z-index:1200;background:rgba(0,0,0,0.72);display:flex;align-items:center;justify-content:center;padding:16px;">
-              <div style="width:100%;max-width:440px;background:#141419;border:1px solid rgba(255,255,255,0.14);border-radius:16px;padding:22px 24px;box-shadow:0 24px 64px rgba(0,0,0,0.6);">
-                <h3 style="margin:0 0 8px;font-size:1.12rem;color:#fff;">Konfirmasi Sync iPhone</h3>
-                <p class="muted" style="margin:0 0 14px;font-size:0.86rem;line-height:1.5;">
-                  Pastikan akun tujuan sudah benar sebelum memulai penyalinan semua foto &amp; video dari iPhone:
+              <div style="width:100%;max-width:400px;background:#141419;border:1px solid rgba(255,255,255,0.14);border-radius:18px;padding:22px 24px;box-shadow:0 24px 64px rgba(0,0,0,0.6);">
+                <h3 style="margin:0 0 6px;font-size:1.08rem;color:#fff;">Confirm USB Sync</h3>
+                <p class="muted" style="margin:0 0 14px;font-size:0.84rem;">
+                  Verify the destination account before syncing <code>DCIM/</code>.
                 </p>
-                <div style="background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.4);border-radius:12px;padding:12px 14px;margin-bottom:14px;">
-                  <div style="font-size:0.75rem;color:#93c5fd;text-transform:uppercase;letter-spacing:0.04em;">Akun Tujuan (User Login)</div>
-                  <div id="iphone-modal-user" style="font-size:1.25rem;font-weight:700;color:#fff;margin-top:2px;">-</div>
-                  <div style="font-size:0.8rem;color:#cbd5e1;margin-top:4px;">Folder: <code id="iphone-modal-path">ftp/-/</code> (Photos &amp; Videos)</div>
-                  <div id="iphone-modal-device" class="muted" style="font-size:0.78rem;margin-top:6px;"></div>
+                <div style="background:rgba(99,102,241,0.12);border:1px solid rgba(129,140,248,0.35);border-radius:12px;padding:12px 14px;margin-bottom:16px;">
+                  <div id="iphone-modal-user" style="font-size:1.15rem;font-weight:700;color:#fff;">-</div>
+                  <div style="font-size:0.78rem;color:#cbd5e1;margin-top:3px;"><code id="iphone-modal-path">ftp/-/</code></div>
+                  <div id="iphone-modal-device" class="muted" style="font-size:0.76rem;margin-top:4px;"></div>
                 </div>
-                <p class="muted" style="margin:0 0 18px;font-size:0.79rem;line-height:1.45;">
-                  Semua foto &amp; video dari <code>DCIM/</code> akan disync. File yang sudah ada dilewati otomatis; file hilang dipulihkan dengan metadata favorit &amp; album tetap utuh.
-                </p>
                 <div style="display:flex;justify-content:flex-end;gap:10px;">
-                  <button id="iphone-modal-cancel" class="btn-ghost" type="button">Batal</button>
-                  <button id="iphone-modal-confirm" class="btn-primary" type="button">Ya, Mulai Sync</button>
+                  <button id="iphone-modal-cancel" class="btn-ghost" type="button">Cancel</button>
+                  <button id="iphone-modal-confirm" class="btn-gradient" type="button">Start Sync</button>
                 </div>
               </div>
-            </div>
-
-            <div class="section-header">
-              <div>
-                <h2>Sync &amp; Remainder</h2>
-                <p class="muted" style="margin:4px 0 0;font-size:0.84rem;">Pilih foto/video dari HP atau laptop untuk cek mana yang belum tersync ke akun <strong id="sync-user-label">-</strong>.</p>
-              </div>
-              <label class="btn-primary sync-pick-btn">
-                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                <span>Pilih Foto / Video</span>
-                <input id="sync-file-input" type="file" multiple accept="image/*,video/*" hidden />
-              </label>
-            </div>
-
-            <div class="sync-summary-grid">
-              <div class="metric-card">
-                <div class="metric-label">Sudah di Server</div>
-                <div id="sync-cloud-total" class="metric-value">-</div>
-                <div class="metric-sub muted">Total media akun ini</div>
-              </div>
-              <div class="metric-card accent-amber">
-                <div class="metric-label">Remainder (Belum Sync)</div>
-                <div id="sync-rem-count" class="metric-value">0</div>
-                <div id="sync-rem-size" class="metric-sub muted">0 B</div>
-              </div>
-              <div class="metric-card accent-green">
-                <div class="metric-label">Sudah Tersync</div>
-                <div id="sync-done-count" class="metric-value">0</div>
-                <div class="metric-sub muted">Otomatis dilewati</div>
-              </div>
-            </div>
-
-            <div id="sync-scan-progress" class="panel hidden" style="margin-top:14px;">
-              <div class="upload-bar-top">
-                <span id="sync-scan-label">Memeriksa checksum file...</span>
-                <span id="sync-scan-pct" class="muted">0%</span>
-              </div>
-              <div class="progress-track"><div id="sync-scan-bar" class="progress-fill"></div></div>
-            </div>
-
-            <div id="sync-toolbar" class="sync-toolbar hidden">
-              <div class="sync-filters">
-                <button class="filter-pill active" data-sync-filter="unsynced">Belum Sync (<span id="f-unsynced">0</span>)</button>
-                <button class="filter-pill" data-sync-filter="synced">Sudah Sync (<span id="f-synced">0</span>)</button>
-                <button class="filter-pill" data-sync-filter="all">Semua (<span id="f-all">0</span>)</button>
-              </div>
-              <div class="sync-actions">
-                <button id="sync-select-all" class="btn-ghost small">Pilih Semua</button>
-                <button id="sync-clear-btn" class="btn-ghost small">Bersihkan</button>
-                <button id="sync-start-btn" class="btn-primary small">Sync Terpilih (0)</button>
-              </div>
-            </div>
-
-            <div id="sync-list" class="sync-list"></div>
-
-            <div id="sync-empty" class="empty-state">
-              <div class="empty-icon">
-                <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
-              </div>
-              <h3>Cek Remainder Foto &amp; Video</h3>
-              <p class="muted">Klik <strong>Pilih Foto / Video</strong> di atas. Browser akan mengecek SHA-1 secara lokal tanpa upload ulang file yang sudah ada di server.</p>
             </div>
           </div>
         </section>
@@ -293,6 +344,24 @@
             <div id="albums-grid" class="albums-grid"></div>
           </div>
         </section>
+
+        <!-- Delete Album Confirmation Modal -->
+        <div id="album-delete-modal" class="hidden" style="position:fixed;inset:0;z-index:1250;background:rgba(0,0,0,0.74);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;">
+          <div class="album-del-dialog">
+            <div class="album-del-icon">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+            </div>
+            <h3 style="margin:0 0 6px;font-size:1.1rem;color:#fff;">Delete Album</h3>
+            <p class="muted" style="margin:0 0 14px;font-size:0.84rem;line-height:1.45;">
+              Your photos &amp; videos will stay safe in your library. Type <strong id="album-del-target-name" style="color:#fff;"></strong> below to confirm.
+            </p>
+            <input id="album-del-confirm-input" type="text" class="console-input" placeholder="Type album name..." autocomplete="off" style="width:100%;margin-bottom:16px;" />
+            <div style="display:flex;justify-content:flex-end;gap:10px;">
+              <button id="album-del-cancel" type="button" class="btn-ghost">Cancel</button>
+              <button id="album-del-submit" type="button" class="btn-danger" disabled style="opacity:0.45;cursor:not-allowed;">Delete Album</button>
+            </div>
+          </div>
+        </div>
 
         <!-- Blog (Shared Notes Reader & Link Manager) -->
         <section id="view-blog" class="view-section hidden">
@@ -318,10 +387,9 @@
           <div class="page-pad">
             <div class="section-header">
               <h2>System &amp; Library</h2>
-              <button id="mobile-logout-btn" class="btn-danger small mobile-only">Sign Out</button>
             </div>
 
-            <!-- Enterprise Telemetry Grid -->
+            <!-- Telemetry Grid -->
             <div class="telemetry-grid">
               <div class="metric-card">
                 <div class="metric-label">Library Storage</div>
@@ -337,7 +405,7 @@
               <div class="metric-card">
                 <div class="metric-label">CPU Load</div>
                 <div id="m-cpu" class="metric-value">-</div>
-                <div class="metric-sub muted">Raspberry Pi 3B</div>
+                <div id="m-cpu-sub" class="metric-sub muted hidden"></div>
               </div>
               <div class="metric-card">
                 <div class="metric-label">Temperature</div>
@@ -385,7 +453,7 @@
                     </div>
                     <div>
                       <div class="console-title">Storage &amp; Connection</div>
-                      <p class="console-sub">Pilih backend penyimpanan &amp; uji konektivitas langsung dari UI — tersimpan aman di SQLite.</p>
+                      <p class="console-sub">Choose a storage backend &amp; test connectivity live from the UI — persisted safely in SQLite.</p>
                     </div>
                   </div>
                   <span id="sc-source-badge" class="source-pill">source: -</span>
@@ -398,7 +466,7 @@
                     <option value="s3a">S3 / S3A Object Storage</option>
                   </select>
 
-                  <div class="console-section-label">Pilih Backend Penyimpanan</div>
+                  <div class="console-section-label">Choose Storage Backend</div>
                   <div class="mode-cards">
                     <button type="button" class="mode-card" data-sc-mode="local">
                       <div class="mode-card-icon">
@@ -406,7 +474,7 @@
                       </div>
                       <div>
                         <div class="mode-card-title">Local Disk</div>
-                        <div class="mode-card-desc">Penyimpanan cepat di disk lokal / SD card untuk setup awal.</div>
+                        <div class="mode-card-desc">Fast local disk storage for initial setup.</div>
                       </div>
                     </button>
                     <button type="button" class="mode-card" data-sc-mode="nfs">
@@ -415,7 +483,7 @@
                       </div>
                       <div>
                         <div class="mode-card-title">Zilog-FS NFS</div>
-                        <div class="mode-card-desc">Mount jaringan terdistribusi langsung ke <code>/mnt/zilog-fs</code>.</div>
+                        <div class="mode-card-desc">Distributed network mount directly at <code>/mnt/zilog-fs</code>.</div>
                       </div>
                     </button>
                     <button type="button" class="mode-card" data-sc-mode="s3a">
@@ -424,7 +492,7 @@
                       </div>
                       <div>
                         <div class="mode-card-title">S3 / S3A Object</div>
-                        <div class="mode-card-desc">Bucket object storage dengan autentikasi SigV4.</div>
+                        <div class="mode-card-desc">Object storage bucket with SigV4 authentication.</div>
                       </div>
                     </button>
                   </div>
@@ -488,7 +556,7 @@
                       </label>
                       <label class="console-field">
                         <span>Secret Key <span id="sc-s3-sk-hint" style="color:#4ade80;"></span></span>
-                        <input id="sc-s3-sk" type="password" placeholder="kosongkan untuk mempertahankan" />
+                        <input id="sc-s3-sk" type="password" placeholder="leave blank to keep current" />
                       </label>
                       <label style="display:flex;align-items:center;gap:9px;font-size:0.84rem;padding-top:20px;cursor:pointer;">
                         <input id="sc-s3-pathstyle" type="checkbox" checked style="width:16px;height:16px;accent-color:#4f46e5;" />
@@ -498,7 +566,7 @@
                   </div>
 
                   <div class="console-divider">
-                    <div class="console-section-label">Streaming &amp; Playback Tuning <span class="muted" style="font-weight:400;text-transform:none;">(live — tanpa rebuild / restart)</span></div>
+                    <div class="console-section-label">Streaming &amp; Playback Tuning <span class="muted" style="font-weight:400;text-transform:none;">(live — no rebuild or restart)</span></div>
                     <div class="console-grid">
                       <label class="console-field">
                         <span>Video Buffer (KB, 4–4096)</span>
@@ -509,7 +577,7 @@
                         <input id="sc-thumb-buf-kb" type="number" min="4" max="1024" step="1" placeholder="64" />
                       </label>
                       <label class="console-field">
-                        <span>Cache Max-Age (detik, 0 = no-store)</span>
+                        <span>Cache Max-Age (seconds, 0 = no-store)</span>
                         <input id="sc-cache-max-age" type="number" min="0" max="2592000" step="1" placeholder="86400" />
                       </label>
                     </div>
@@ -520,7 +588,7 @@
                       <button id="sc-test-btn" type="button" class="btn-ghost" style="border:1px solid rgba(255,255,255,0.14);padding:10px 16px;">Test Connection</button>
                       <button id="sc-save-btn" type="submit" class="btn-gradient">Save &amp; Apply</button>
                     </div>
-                    <span id="sc-status-msg" class="console-status muted">Siap untuk konfigurasi</span>
+                    <span id="sc-status-msg" class="console-status muted">Ready to configure</span>
                   </div>
                 </form>
               </div>
@@ -536,7 +604,7 @@
                     </div>
                     <div>
                       <div class="console-title">RBAC</div>
-                      <p class="console-sub"><strong>DENY</strong> selalu mengalahkan <strong>ALLOW</strong> · <strong>Default-Deny</strong> bila tidak ada policy Allow.</p>
+                      <p class="console-sub"><strong>DENY</strong> always overrides <strong>ALLOW</strong> · <strong>Default-Deny</strong> when no Allow policy matches.</p>
                     </div>
                   </div>
                   <div class="seg-tabs">
@@ -599,7 +667,7 @@
                       <button type="submit" class="btn-gradient">Evaluate</button>
                     </div>
                   </form>
-                  <div id="rbac-sim-result" class="muted" style="font-size:0.86rem;">Masukkan username &amp; resource untuk menguji keputusan policy RBAC.</div>
+                  <div id="rbac-sim-result" class="muted" style="font-size:0.86rem;">Enter a username &amp; resource to test RBAC policy evaluation.</div>
                 </div>
 
                 <!-- Tab: Audit Log -->
@@ -610,10 +678,69 @@
             </div>
           </div>
         </section>
+        <!-- Account Settings & Change Password -->
+        <section id="view-settings" class="view-section hidden">
+          <div class="page-pad" style="max-width:760px;">
+            <div class="section-header">
+              <div>
+                <h2>Settings</h2>
+                <p class="muted" style="margin:4px 0 0;font-size:0.86rem;">Manage your account profile, security, and password.</p>
+              </div>
+            </div>
+
+            <div class="console-card">
+              <div class="console-head">
+                <div class="console-title-wrap">
+                  <div class="console-icon storage">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+                  </div>
+                  <div>
+                    <div id="settings-username" class="console-title">Account</div>
+                    <p id="settings-role" class="console-sub">Role: member</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="console-card" style="margin-top:16px;">
+              <div class="console-head">
+                <div class="console-title-wrap">
+                  <div class="console-icon ranger">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                  </div>
+                  <div>
+                    <div class="console-title">Change Password</div>
+                    <p class="console-sub">Use a strong password with at least 4 characters.</p>
+                  </div>
+                </div>
+              </div>
+              <form id="change-password-form" class="console-form">
+                <div class="console-grid" style="grid-template-columns:1fr;">
+                  <label class="console-field">
+                    <span>Current Password</span>
+                    <input id="cp-current" type="password" required autocomplete="current-password" placeholder="Enter current password" />
+                  </label>
+                  <label class="console-field">
+                    <span>New Password</span>
+                    <input id="cp-new" type="password" required minlength="4" autocomplete="new-password" placeholder="Enter new password" />
+                  </label>
+                  <label class="console-field">
+                    <span>Confirm New Password</span>
+                    <input id="cp-confirm" type="password" required minlength="4" autocomplete="new-password" placeholder="Re-enter new password" />
+                  </label>
+                </div>
+                <div class="console-actions">
+                  <button id="cp-submit-btn" type="submit" class="btn-gradient">Update Password</button>
+                  <span id="cp-status-msg" class="console-status muted"></span>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
 
-    <!-- iOS-Grade Frosted Mobile Bottom Tab Bar -->
+    <!-- Instagram-style Frosted Mobile Bottom Tab Bar (5 clean tabs) -->
     <nav class="mobile-nav">
       <button class="nav-item active" data-view="timeline">
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
@@ -623,9 +750,9 @@
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="16" rx="3"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
         <span>Videos</span>
       </button>
-      <button class="nav-item" data-view="sync">
-        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="12 16 12 11"/><polyline points="9.5 13.5 12 11 14.5 13.5"/></svg>
-        <span>Sync</span>
+      <button class="nav-item" data-view="favorites">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+        <span>Favorites</span>
       </button>
       <button class="nav-item" data-view="albums">
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
@@ -634,10 +761,6 @@
       <button class="nav-item" data-view="blog">
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
         <span>Blog</span>
-      </button>
-      <button class="nav-item" data-view="library">
-        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="17" r="1" fill="currentColor"/></svg>
-        <span>System</span>
       </button>
     </nav>
   </div>
@@ -660,6 +783,8 @@
     <div id="lb-body" class="lightbox-body">
       <button id="lb-prev" class="lb-nav prev desktop-only">‹</button>
       <div id="lb-media" class="lb-media"></div>
+      <div id="lb-heart-burst" class="lb-heart-burst hidden" aria-hidden="true">♥</div>
+      <div id="lb-play-flash" class="lb-play-flash hidden" aria-hidden="true"></div>
       <button id="lb-next" class="lb-nav next desktop-only">›</button>
     </div>
 

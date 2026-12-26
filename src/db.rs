@@ -177,6 +177,14 @@ impl Database {
                 PRIMARY KEY (album_id, asset_id)
             );
 
+            CREATE TABLE IF NOT EXISTS album_users (
+                album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                role TEXT NOT NULL DEFAULT 'editor',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (album_id, user_id)
+            );
+
             CREATE TABLE IF NOT EXISTS iphone_trusted_devices (
                 udid TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -527,6 +535,15 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_user_password(&self, user_id: &str, new_password_hash: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![new_password_hash, user_id],
+        )?;
+        Ok(())
+    }
+
     pub fn asset_exists_by_sha256(&self, user_id: &str, sha256: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
         let id = conn
@@ -606,13 +623,23 @@ impl Database {
              FROM assets a ",
         );
 
-        let mut conditions = vec!["a.user_id = ?".to_string()];
-        let mut param_values: Vec<rusqlite::types::Value> = vec![user_id.to_string().into()];
+        let mut conditions = Vec::new();
+        let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
 
         if let Some(aid) = album_id {
             sql.push_str("JOIN album_assets aa ON aa.asset_id = a.id ");
             conditions.push("aa.album_id = ?".to_string());
             param_values.push(aid.to_string().into());
+            // Allow reading assets in an album owned by OR shared with this user.
+            conditions.push(
+                "(a.user_id = ? OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = aa.album_id AND au.user_id = ?))"
+                    .to_string(),
+            );
+            param_values.push(user_id.to_string().into());
+            param_values.push(user_id.to_string().into());
+        } else {
+            conditions.push("a.user_id = ?".to_string());
+            param_values.push(user_id.to_string().into());
         }
 
         if favorite_only {
@@ -1153,6 +1180,86 @@ impl Database {
         Ok(out)
     }
 
+    pub fn list_album_users(&self, album_id: &str) -> Result<Vec<(User, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username, u.role, u.created_at, au.role
+             FROM album_users au
+             JOIN users u ON u.id = au.user_id
+             WHERE au.album_id = ?1
+             ORDER BY u.username ASC",
+        )?;
+        let rows = stmt.query_map(params![album_id], |r| {
+            Ok((
+                User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    role: r.get(2)?,
+                    created_at: r.get(3)?,
+                },
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_album_users(
+        &self,
+        album_id: &str,
+        owner_id: &str,
+        entries: &[(String, String)],
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let is_owner: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM albums WHERE id = ?1 AND user_id = ?2",
+            params![album_id, owner_id],
+            |r| r.get(0),
+        )?;
+        if is_owner == 0 {
+            return Ok(false);
+        }
+        let now = Utc::now().to_rfc3339();
+        for (uid, role) in entries {
+            if uid == owner_id {
+                continue;
+            }
+            let r = if role == "viewer" { "viewer" } else { "editor" };
+            conn.execute(
+                "INSERT INTO album_users (album_id, user_id, role, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(album_id, user_id) DO UPDATE SET role = excluded.role",
+                params![album_id, uid, r, now],
+            )?;
+        }
+        Ok(true)
+    }
+
+    pub fn remove_album_user(
+        &self,
+        album_id: &str,
+        requester_id: &str,
+        target_user_id: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let is_owner: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM albums WHERE id = ?1 AND user_id = ?2",
+            params![album_id, requester_id],
+            |r| r.get(0),
+        )?;
+        if is_owner == 0 && requester_id != target_user_id {
+            return Ok(false);
+        }
+        let affected = conn.execute(
+            "DELETE FROM album_users WHERE album_id = ?1 AND user_id = ?2",
+            params![album_id, target_user_id],
+        )?;
+        Ok(affected > 0)
+    }
+
     pub fn toggle_favorite(&self, id: &str, user_id: &str) -> Result<Option<bool>> {
         let conn = self.conn.lock().unwrap();
         let current: Option<i64> = conn
@@ -1236,6 +1343,7 @@ impl Database {
                      ORDER BY a.taken_at DESC LIMIT 1) as cover_id
              FROM albums al
              WHERE al.user_id = ?1
+                OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = al.id AND au.user_id = ?1)
              ORDER BY al.created_at DESC",
         )?;
         let rows = stmt.query_map(params![user_id], |r| {

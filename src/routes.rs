@@ -60,6 +60,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/favorites", get(serve_index))
         .route("/albums", get(serve_index))
         .route("/library", get(serve_index))
+        .route("/settings", get(serve_index))
         .route("/app.js", get(serve_js))
         .route("/styles.css", get(serve_css))
         .route("/manifest.json", get(serve_manifest))
@@ -74,6 +75,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/setup", post(setup_admin))
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
+        .route("/api/auth/change-password", post(change_password))
         .route("/api/auth/me", get(me))
         .route("/api/auth/register", post(register_user))
         .route("/api/web/users", get(list_users))
@@ -448,6 +450,56 @@ async fn me(AuthUser(user): AuthUser) -> impl IntoResponse {
     Json(json!({ "user": user }))
 }
 
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    if req.new_password.len() < 4 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "New password must be at least 4 characters".into(),
+        ));
+    }
+    let found = state
+        .db
+        .find_user_for_login(&user.username)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (_, current_hash) = match found {
+        Some(v) => v,
+        None => return Err((StatusCode::NOT_FOUND, "User not found".into())),
+    };
+    let cur_pw = req.current_password.clone();
+    let valid = tokio::task::spawn_blocking(move || verify_password(&cur_pw, &current_hash))
+        .await
+        .unwrap_or(false);
+    if !valid {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Current password is incorrect".into(),
+        ));
+    }
+    let new_pw = req.new_password.clone();
+    let new_hash = tokio::task::spawn_blocking(move || hash_password(&new_pw))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Hash task failed".into()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .db
+        .update_user_password(&user.id, &new_hash)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "message": "Password updated successfully."
+    })))
+}
+
 async fn register_user(
     AuthUser(admin): AuthUser,
     State(state): State<AppState>,
@@ -797,7 +849,8 @@ pub async fn serve_thumb(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::VARY, "Authorization, Cookie")
         .body(body)
         .unwrap())
 }
@@ -1236,6 +1289,24 @@ async fn delete_asset(
     Ok(Json(json!({ "deleted": true })))
 }
 
+pub fn read_cpu_model() -> String {
+    if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+        for key in ["model name", "Model", "Hardware"] {
+            for line in cpuinfo.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim() == key {
+                        let cleaned = v.trim();
+                        if !cleaned.is_empty() {
+                            return cleaned.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 pub fn read_linux_system_stats() -> (u64, u64, u64, Option<f32>, Option<f32>) {
     let mut app_rss_bytes = 0u64;
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -1294,6 +1365,7 @@ async fn get_stats(
     let (app_rss_bytes, sys_mem_total_bytes, sys_mem_available_bytes, cpu_temp_c, cpu_usage_pct) =
         read_linux_system_stats();
     let sys_mem_used_bytes = sys_mem_total_bytes.saturating_sub(sys_mem_available_bytes);
+    let cpu_model = read_cpu_model();
     Ok(Json(json!({
         "total_assets": stats.total_assets,
         "total_images": stats.total_images,
@@ -1304,7 +1376,8 @@ async fn get_stats(
         "sys_mem_used_bytes": sys_mem_used_bytes,
         "sys_mem_available_bytes": sys_mem_available_bytes,
         "cpu_temp_c": cpu_temp_c,
-        "cpu_usage_pct": cpu_usage_pct
+        "cpu_usage_pct": cpu_usage_pct,
+        "cpu_model": cpu_model
     })))
 }
 

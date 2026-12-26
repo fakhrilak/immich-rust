@@ -108,7 +108,7 @@ function showAuth(isSetup) {
   $("auth-view").classList.remove("hidden");
   $("auth-title").textContent = isSetup ? "Create Admin Account" : "Sign In";
   $("auth-subtitle").textContent = isSetup
-    ? "First-time setup for your Raspberry Pi photo cloud"
+    ? "First-time setup for your self-hosted photo cloud"
     : "Self-hosted photo & video cloud";
   $("auth-submit").textContent = isSetup ? "Create Admin & Start" : "Sign In";
   $("auth-error").classList.add("hidden");
@@ -117,8 +117,17 @@ function showAuth(isSetup) {
 function enterApp() {
   $("auth-view").classList.add("hidden");
   $("app-shell").classList.remove("hidden");
-  $("user-badge").textContent = `${state.user.username} (${state.user.role})`;
-  $("mobile-user-btn").textContent = (state.user.username || "U")[0].toUpperCase();
+  const uname = state.user.username || "User";
+  const urole = state.user.role || "user";
+  const initial = uname[0].toUpperCase();
+  $("user-badge").textContent = uname;
+  if ($("user-role-label")) $("user-role-label").textContent = urole;
+  if ($("user-avatar-initial")) $("user-avatar-initial").textContent = initial;
+  $("mobile-user-btn").textContent = initial;
+  if ($("mobile-user-name")) $("mobile-user-name").textContent = uname;
+  if ($("mobile-user-role")) $("mobile-user-role").textContent = urole;
+  if ($("settings-username")) $("settings-username").textContent = uname;
+  if ($("settings-role")) $("settings-role").textContent = `Role: ${urole}`;
   if (state.user.role === "admin") {
     $("admin-users-panel").classList.remove("hidden");
   }
@@ -130,7 +139,7 @@ function enterApp() {
   }
   loadAlbums();
   const pathView = window.location.pathname.replace(/^\/+/, "").split("/")[0];
-  const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library"];
+  const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library", "settings"];
   if (!state.storageConfigured) {
     switchView("library", true);
   } else if (validViews.includes(pathView) && pathView !== "timeline") {
@@ -172,9 +181,8 @@ async function doLogout() {
   localStorage.removeItem("immich_rs_token");
   showAuth(false);
 }
-$("logout-btn").addEventListener("click", doLogout);
-$("mobile-logout-btn").addEventListener("click", doLogout);
-$("mobile-user-btn").addEventListener("click", () => switchView("library"));
+$("logout-btn")?.addEventListener("click", doLogout);
+$("mobile-logout-btn")?.addEventListener("click", doLogout);
 
 // Navigation
 document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -186,7 +194,7 @@ document.querySelectorAll(".nav-item").forEach((btn) => {
 
 window.addEventListener("popstate", () => {
   const pathView = window.location.pathname.replace(/^\/+/, "").split("/")[0];
-  const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library"];
+  const validViews = ["timeline", "videos", "sync", "favorites", "albums", "blog", "library", "settings"];
   state.activeAlbum = null;
   switchView(validViews.includes(pathView) ? pathView : "timeline", false);
 });
@@ -220,6 +228,7 @@ function switchView(view, pushUrl = true) {
   $("view-albums").classList.toggle("hidden", view !== "albums");
   $("view-blog").classList.toggle("hidden", view !== "blog");
   $("view-library").classList.toggle("hidden", view !== "library");
+  if ($("view-settings")) $("view-settings").classList.toggle("hidden", view !== "settings");
 
   if (["timeline", "favorites", "videos"].includes(view)) {
     loadAssets();
@@ -235,6 +244,10 @@ function switchView(view, pushUrl = true) {
     loadStats();
     if (state.user?.role === "admin") loadUsers();
     loadSystemRbacAndStorage();
+  } else if (view === "settings") {
+    if ($("settings-username")) $("settings-username").textContent = state.user?.username || "Account";
+    if ($("settings-role")) $("settings-role").textContent = `Role: ${state.user?.role || "user"}`;
+    if ($("cp-status-msg")) $("cp-status-msg").textContent = "";
   }
 }
 
@@ -242,9 +255,22 @@ async function loadStats() {
   try {
     const s = await api("/api/stats");
     const countsText = `${s.total_images} photos · ${s.total_videos} videos`;
-    $("stats-box").textContent = `${countsText} (${formatBytes(s.total_bytes)})`;
+    if ($("stat-photos")) $("stat-photos").textContent = Number(s.total_images || 0).toLocaleString();
+    if ($("stat-videos")) $("stat-videos").textContent = Number(s.total_videos || 0).toLocaleString();
+    if ($("stat-size")) $("stat-size").textContent = formatBytes(s.total_bytes);
+    if ($("stats-box")) $("stats-box").textContent = `${countsText} (${formatBytes(s.total_bytes)})`;
     $("m-storage").textContent = formatBytes(s.total_bytes);
     $("m-counts").textContent = countsText;
+    const cpuSub = $("m-cpu-sub");
+    if (cpuSub) {
+      if (s.cpu_model) {
+        cpuSub.textContent = s.cpu_model;
+        cpuSub.classList.remove("hidden");
+      } else {
+        cpuSub.textContent = "";
+        cpuSub.classList.add("hidden");
+      }
+    }
     const syncCloud = $("sync-cloud-total");
     if (syncCloud) syncCloud.textContent = String((s.total_images || 0) + (s.total_videos || 0));
 
@@ -512,39 +538,67 @@ async function loadAlbums() {
   } catch {}
 }
 
+let pendingDeleteAlbum = null;
+
+function openDeleteAlbumModal(al) {
+  pendingDeleteAlbum = al;
+  const modal = $("album-delete-modal");
+  const nameEl = $("album-del-target-name");
+  const input = $("album-del-confirm-input");
+  const submit = $("album-del-submit");
+  if (!modal || !nameEl || !input || !submit) return;
+  nameEl.textContent = al.name;
+  input.value = "";
+  submit.disabled = true;
+  submit.style.opacity = "0.45";
+  submit.style.cursor = "not-allowed";
+  modal.classList.remove("hidden");
+  setTimeout(() => input.focus(), 40);
+}
+
+function closeDeleteAlbumModal() {
+  pendingDeleteAlbum = null;
+  $("album-delete-modal")?.classList.add("hidden");
+}
+
 function renderAlbums() {
   const grid = $("albums-grid");
   grid.innerHTML = "";
   if (state.albums.length === 0) {
-    grid.innerHTML = `<p class="muted">No albums yet. Create one above!</p>`;
+    grid.innerHTML = `<div class="sync-empty-card" style="grid-column:1/-1;">
+      <h3>No albums yet</h3>
+      <p class="muted">Create your first album above to organize photos and videos.</p>
+    </div>`;
     return;
   }
   for (const al of state.albums) {
     const card = document.createElement("div");
-    card.className = "album-card";
+    card.className = "album-card album-card-modern";
     const cover = al.cover_asset_id
-      ? `<img src="/api/assets/${al.cover_asset_id}/thumb" loading="lazy" />`
-      : `<span>Empty</span>`;
+      ? `<img src="/api/assets/${al.cover_asset_id}/thumb" loading="lazy" alt="${escapeHtml(al.name)}" />`
+      : `<div class="album-empty-cover"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></div>`;
+    const countLabel = al.asset_count === 1 ? "1 item" : `${al.asset_count} items`;
     card.innerHTML = `
-      <div class="album-cover">${cover}</div>
-      <div class="album-info">
-        <div style="min-width:0;">
-          <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${al.name}</strong>
-          <div class="muted">${al.asset_count} items</div>
+      <div class="album-cover-wrap">
+        ${cover}
+        <button class="album-del-fab" type="button" data-del="${al.id}" title="Delete album" aria-label="Delete album">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+        </button>
+        <div class="album-cover-grad"></div>
+        <div class="album-cover-meta">
+          <strong class="album-name">${escapeHtml(al.name)}</strong>
+          <span class="album-count">${countLabel}</span>
         </div>
-        <button class="btn-danger small" data-del="${al.id}">Del</button>
       </div>
     `;
     card.addEventListener("click", (e) => {
-      if (e.target.dataset.del) return;
+      if (e.target.closest("[data-del]")) return;
       state.activeAlbum = al;
       switchView("timeline", true);
     });
-    card.querySelector("[data-del]").addEventListener("click", async (e) => {
+    card.querySelector("[data-del]").addEventListener("click", (e) => {
       e.stopPropagation();
-      if (!confirm(`Delete album "${al.name}"? (Photos will NOT be deleted)`)) return;
-      await api(`/api/web/albums/${al.id}`, { method: "DELETE" });
-      loadAlbums();
+      openDeleteAlbumModal(al);
     });
     grid.appendChild(card);
   }
@@ -626,7 +680,7 @@ $("add-user-form").addEventListener("submit", async (e) => {
 });
 
 // Native-Style Lightbox with Touch Swipe
-function openLightbox(idx) {
+function openLightbox(idx, slideDir) {
   state.lightboxIdx = idx;
   const a = state.assets[idx];
   if (!a) return;
@@ -661,11 +715,18 @@ function openLightbox(idx) {
 
   const media = $("lb-media");
   media.innerHTML = "";
+  media.classList.remove("reel-slide-up", "reel-slide-down");
+  if (slideDir === "up" || slideDir === "down") {
+    void media.offsetWidth; // restart CSS transition cleanly
+    media.classList.add(slideDir === "up" ? "reel-slide-up" : "reel-slide-down");
+  }
   if (a.media_type === "video") {
     const v = document.createElement("video");
     v.src = `/api/assets/${a.id}/video/playback`;
     v.poster = `/api/assets/${a.id}/thumb`;
-    v.controls = true;
+    const isMobile = window.innerWidth <= 768;
+    // Hide native browser controls overlay on mobile (no rotate/play-pause clutter)
+    v.controls = !isMobile;
     v.playsInline = true;
     v.preload = "auto";
     v.onerror = () => {
@@ -740,24 +801,103 @@ $("lb-next").addEventListener("click", () => {
   if (state.lightboxIdx < state.assets.length - 1) openLightbox(state.lightboxIdx + 1);
 });
 
-// Touch swipe in lightbox for mobile
+// Instagram Reels-style smooth swipe (drag-tracking + vertical next/prev + horizontal close + double-tap favorite)
+let lbDragX = 0;
+let lbDragY = 0;
+let lbLastTap = 0;
 $("lb-body").addEventListener(
   "touchstart",
   (e) => {
-    state.touchStartX = e.changedTouches[0].screenX;
+    const t = e.changedTouches[0];
+    state.touchStartX = t.screenX;
+    state.touchStartY = t.screenY;
+    lbDragX = 0;
+    lbDragY = 0;
+    const m = $("lb-media");
+    if (m) m.style.transition = "none";
+  },
+  { passive: true }
+);
+$("lb-body").addEventListener(
+  "touchmove",
+  (e) => {
+    const t = e.changedTouches[0];
+    lbDragX = t.screenX - state.touchStartX;
+    lbDragY = t.screenY - state.touchStartY;
+    const m = $("lb-media");
+    if (!m) return;
+    if (Math.abs(lbDragY) >= Math.abs(lbDragX)) {
+      const opacity = Math.max(0.45, 1 - Math.abs(lbDragY) / 380);
+      m.style.transform = `translate3d(0, ${lbDragY * 0.65}px, 0)`;
+      m.style.opacity = String(opacity);
+    } else {
+      const opacity = Math.max(0.35, 1 - Math.abs(lbDragX) / 280);
+      m.style.transform = `translate3d(${lbDragX * 0.7}px, 0, 0) scale(${Math.max(0.88, 1 - Math.abs(lbDragX) / 900)})`;
+      m.style.opacity = String(opacity);
+    }
   },
   { passive: true }
 );
 $("lb-body").addEventListener(
   "touchend",
   (e) => {
-    const dx = e.changedTouches[0].screenX - state.touchStartX;
-    if (Math.abs(dx) > 55) {
-      if (dx < 0 && state.lightboxIdx < state.assets.length - 1) {
-        openLightbox(state.lightboxIdx + 1);
-      } else if (dx > 0 && state.lightboxIdx > 0) {
-        openLightbox(state.lightboxIdx - 1);
+    const t = e.changedTouches[0];
+    const dx = t.screenX - state.touchStartX;
+    const dy = t.screenY - state.touchStartY;
+    const adx = Math.abs(dx);
+    const ady = Math.abs(dy);
+    const m = $("lb-media");
+    if (m) {
+      m.style.transition = "transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease";
+      m.style.transform = "";
+      m.style.opacity = "";
+    }
+
+    // Single-tap toggles video play/pause; Double-tap toggles Favorite (Instagram style)
+    if (adx < 12 && ady < 12) {
+      const now = Date.now();
+      if (now - lbLastTap < 280) {
+        lbLastTap = 0;
+        clearTimeout(window.__lbSingleTapTimer);
+        const a = state.assets[state.lightboxIdx];
+        if (a && !a.is_favorite) $("lb-fav")?.click();
+        const burst = $("lb-heart-burst");
+        if (burst) {
+          burst.classList.remove("hidden", "pop");
+          void burst.offsetWidth;
+          burst.classList.add("pop");
+          setTimeout(() => burst.classList.add("hidden"), 620);
+        }
+      } else {
+        lbLastTap = now;
+        window.__lbSingleTapTimer = setTimeout(() => {
+          const v = $("lb-media")?.querySelector("video");
+          if (v && window.innerWidth <= 768) {
+            if (v.paused) {
+              v.play().catch(() => {});
+              flashPlayIcon("▶");
+            } else {
+              v.pause();
+              flashPlayIcon("❚❚");
+            }
+          }
+        }, 220);
       }
+      return;
+    }
+
+    // Vertical swipe: next/prev like Instagram Reels
+    if (ady > 42 && ady > adx) {
+      if (dy < 0 && state.lightboxIdx < state.assets.length - 1) {
+        openLightbox(state.lightboxIdx + 1, "up");
+      } else if (dy > 0 && state.lightboxIdx > 0) {
+        openLightbox(state.lightboxIdx - 1, "down");
+      }
+      return;
+    }
+    // Horizontal swipe left/right closes lightbox on mobile web
+    if (adx > 55 && adx >= ady) {
+      closeLightbox();
     }
   },
   { passive: true }
@@ -1007,7 +1147,7 @@ function renderSyncView() {
     if (item.status === "synced") badge.textContent = "Synced ✓";
     else if (item.status === "uploading") badge.textContent = `${item.progress}%`;
     else if (item.status === "error") badge.textContent = "Gagal";
-    else badge.textContent = "Belum Sync";
+    else badge.textContent = "Unsynced";
     row.appendChild(badge);
 
     list.appendChild(row);
@@ -1099,7 +1239,7 @@ $("sync-file-input").addEventListener("change", async (e) => {
         error: null,
       });
     }
-    showToast(`Hasil cek: ${addedUnsynced} belum sync, ${addedSynced} sudah ada`);
+    showToast(`Scan complete: ${addedUnsynced} unsynced, ${addedSynced} already synced`);
   } catch (err) {
     showToast("Gagal cek server: " + err.message);
   } finally {
@@ -1182,7 +1322,7 @@ $("sync-start-btn").addEventListener("click", async () => {
   loadStats();
   showToast(
     failCount > 0
-      ? `Sync selesai: ${okCount} berhasil, ${failCount} gagal`
+      ? `Sync complete: ${okCount} succeeded, ${failCount} failed`
       : `Semua ${okCount} file berhasil disync!`
   );
 });
@@ -1486,7 +1626,7 @@ $("iphone-modal-confirm")?.addEventListener("click", async () => {
     showToast(`Sync iPhone dimulai ke user ${currentName} (${job.job_id})`);
     renderIphoneJob(job);
   } catch (e) {
-    showToast("Start sync gagal: " + e.message);
+    showToast("Failed to start sync: " + e.message);
   }
 });
 
@@ -1574,7 +1714,7 @@ async function loadIphoneStatus() {
     const data = await api("/api/iphone/status");
     const devices = data.devices || [];
     if (devices.length === 0) {
-      box.innerHTML = `<span class="muted">Belum ada iPhone terdeteksi. Colok iPhone via USB lalu klik <strong>Refresh</strong>.</span>`;
+      box.innerHTML = `<span class="muted">No iPhone detected. Plug your iPhone via USB and click <strong>Refresh</strong>.</span>`;
     } else {
       box.innerHTML = devices
         .map((d) => {
@@ -1582,24 +1722,24 @@ async function loadIphoneStatus() {
           const meta = [d.product_type, d.ios_version ? `iOS ${d.ios_version}` : null, d.udid].filter(Boolean).map(escapeHtml).join(" · ");
           const statusBadge = d.paired
             ? `<span style="color:#4ade80;font-weight:600;">Trusted</span>`
-            : `<span style="color:#fbbf24;font-weight:600;">Belum Trusted</span>`;
+            : `<span style="color:#fbbf24;font-weight:600;">Not Trusted</span>`;
           const pairBtn = d.paired
             ? ""
             : `<button class="btn-secondary small" type="button" data-iphone-pair="${escapeHtml(d.udid)}">Trust / Pair</button>`;
           const importBtn = d.paired
-            ? `<button class="btn-primary small" type="button" data-iphone-import="${escapeHtml(d.udid)}" data-iphone-name="${escapeHtml(d.name || "iPhone")}">Sync Semua</button>`
+            ? `<button class="btn-gradient small" type="button" data-iphone-import="${escapeHtml(d.udid)}" data-iphone-name="${escapeHtml(d.name || "iPhone")}">Sync</button>`
             : "";
           const rememberBtn = d.paired
             ? d.remembered_by_me
-              ? `<button class="btn-ghost small" type="button" data-iphone-forget="${escapeHtml(d.udid)}" style="color:#4ade80;border-color:rgba(74,222,128,0.35);">Auto-Sync ✓ (Lupakan)</button>`
-              : `<button class="btn-secondary small" type="button" data-iphone-remember="${escapeHtml(d.udid)}" data-iphone-name="${escapeHtml(d.name || "iPhone")}">Remember iPhone</button>`
+              ? `<button class="btn-ghost small" type="button" data-iphone-forget="${escapeHtml(d.udid)}" style="color:#4ade80;border:1px solid rgba(74,222,128,0.32);">Auto-Sync On</button>`
+              : `<button class="btn-secondary small" type="button" data-iphone-remember="${escapeHtml(d.udid)}" data-iphone-name="${escapeHtml(d.name || "iPhone")}">Auto-Sync</button>`
             : "";
-          return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:10px;margin-top:6px;">
-            <div>
-              <div style="color:#fff;font-weight:600;">${title} · ${statusBadge}${d.remembered_username ? ` · <span style="color:#93c5fd;font-size:0.78rem;">Auto-sync: ${escapeHtml(d.remembered_username)}</span>` : ""}</div>
-              <div class="muted" style="font-size:0.78rem;">${meta}</div>
+          return `<div class="usb-device-row">
+            <div class="usb-device-info">
+              <div class="usb-device-title">${title} <span class="usb-dot ${d.paired ? "ok" : "warn"}"></span><span class="${d.paired ? "usb-status-ok" : "usb-status-warn"}">${d.paired ? "Trusted" : "Not Trusted"}</span></div>
+              <div class="muted usb-device-meta">${meta}${d.remembered_username ? ` · ${escapeHtml(d.remembered_username)}` : ""}</div>
             </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">${pairBtn}${rememberBtn}${importBtn}</div>
+            <div class="usb-device-actions">${pairBtn}${rememberBtn}${importBtn}</div>
           </div>`;
         })
         .join("");
@@ -1613,10 +1753,10 @@ async function loadIphoneStatus() {
               method: "POST",
               body: JSON.stringify({ udid, device_name, auto_sync: true }),
             });
-            showToast(`iPhone disimpan untuk auto-sync user ${state.user?.username}!`);
+            showToast(`iPhone saved for auto-sync (${state.user?.username})!`);
             loadIphoneStatus();
           } catch (e) {
-            showToast("Gagal remember iPhone: " + e.message);
+            showToast("Failed to save iPhone: " + e.message);
           }
         });
       });
@@ -1626,10 +1766,10 @@ async function loadIphoneStatus() {
           const udid = btn.getAttribute("data-iphone-forget");
           try {
             await api(`/api/iphone/remember/${encodeURIComponent(udid)}`, { method: "DELETE" });
-            showToast("Auto-sync iPhone dinonaktifkan.");
+            showToast("iPhone auto-sync disabled.");
             loadIphoneStatus();
           } catch (e) {
-            showToast("Gagal melupakan iPhone: " + e.message);
+            showToast("Failed to forget iPhone: " + e.message);
           }
         });
       });
@@ -1637,16 +1777,16 @@ async function loadIphoneStatus() {
       box.querySelectorAll("[data-iphone-pair]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const udid = btn.getAttribute("data-iphone-pair");
-          showToast("Tekan 'Trust' di layar iPhone...");
+          showToast("Tap 'Trust' on your iPhone screen...");
           try {
             const res = await api("/api/iphone/pair", {
               method: "POST",
               body: JSON.stringify({ udid }),
             });
-            showToast(res.success ? "iPhone berhasil di-trust!" : `Pair: ${res.message}`);
+            showToast(res.success ? "iPhone trusted!" : `Pair: ${res.message}`);
             loadIphoneStatus();
           } catch (e) {
-            showToast("Pair gagal: " + e.message);
+            showToast("Pairing failed: " + e.message);
           }
         });
       });
@@ -1669,18 +1809,21 @@ async function loadIphoneStatus() {
       } else {
         remBox.classList.remove("hidden");
         remBox.innerHTML =
-          `<div class="muted" style="font-size:0.76rem;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:6px;">iPhone Tersimpan (Auto-Sync saat dicolok)</div>` +
+          `<div class="muted" style="font-size:0.74rem;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:8px;">Saved iPhones (Auto-Sync)</div>` +
           remembered
-            .map((r) => `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:0.8rem;padding:4px 0;">
-              <span><strong style="color:#fff;">${escapeHtml(r.device_name || "iPhone")}</strong> <span class="muted">(${escapeHtml(r.udid)}) → user <strong>${escapeHtml(r.username)}</strong>${r.last_sync_at ? ` · terakhir sync ${escapeHtml(r.last_sync_at.slice(0,16).replace("T"," "))}` : ""}</span></span>
-              <button class="btn-ghost small" type="button" data-iphone-forget="${escapeHtml(r.udid)}">Lupakan</button>
+            .map((r) => `<div class="usb-device-row" style="margin-bottom:6px;padding:10px 12px;">
+              <div class="usb-device-info">
+                <div style="color:#fff;font-weight:600;font-size:0.86rem;">${escapeHtml(r.device_name || "iPhone")}</div>
+                <div class="muted" style="font-size:0.74rem;margin-top:2px;word-break:break-all;">${escapeHtml(r.udid)} → <strong>${escapeHtml(r.username)}</strong>${r.last_sync_at ? ` · last sync ${escapeHtml(r.last_sync_at.slice(0,16).replace("T"," "))}` : ""}</div>
+              </div>
+              <button class="btn-ghost small" type="button" data-iphone-forget="${escapeHtml(r.udid)}" style="border:1px solid rgba(255,255,255,0.12);">Forget</button>
             </div>`)
             .join("");
         remBox.querySelectorAll("[data-iphone-forget]").forEach((btn) => {
           btn.addEventListener("click", async () => {
             const udid = btn.getAttribute("data-iphone-forget");
             await api(`/api/iphone/remember/${encodeURIComponent(udid)}`, { method: "DELETE" });
-            showToast("Auto-sync iPhone dinonaktifkan.");
+            showToast("iPhone auto-sync disabled.");
             loadIphoneStatus();
           });
         });
@@ -1691,7 +1834,7 @@ async function loadIphoneStatus() {
     const running = jobs.find((j) => j.state === "running") || jobs[jobs.length - 1];
     if (running) renderIphoneJob(running);
   } catch (e) {
-    box.innerHTML = `<span style="color:#ff6b78;">Gagal cek status iPhone: ${escapeHtml(e.message)}</span>`;
+    box.innerHTML = `<span style="color:#ff6b78;">Failed to check iPhone status: ${escapeHtml(e.message)}</span>`;
   }
 }
 
@@ -1700,9 +1843,9 @@ $("iphone-cancel-btn")?.addEventListener("click", async () => {
   if (!iphoneActiveJobId) return;
   try {
     await api(`/api/iphone/jobs/${encodeURIComponent(iphoneActiveJobId)}/cancel`, { method: "POST" });
-    showToast("Membatalkan import iPhone...");
+    showToast("Cancelling iPhone import...");
   } catch (e) {
-    showToast("Cancel gagal: " + e.message);
+    showToast("Cancel failed: " + e.message);
   }
 });
 
@@ -1773,7 +1916,7 @@ async function loadStorageConfig() {
     $("sc-s3-bucket").value = c.s3_bucket || "";
     $("sc-s3-ak").value = c.s3_access_key || "";
     $("sc-s3-sk").value = "";
-    $("sc-s3-sk-hint").textContent = c.s3_secret_key_set ? "(tersimpan)" : "";
+    $("sc-s3-sk-hint").textContent = c.s3_secret_key_set ? "(saved)" : "";
     $("sc-s3-pathstyle").checked = c.s3_force_path_style !== false;
     if ($("sc-video-buf-kb")) $("sc-video-buf-kb").value = c.video_stream_buffer_kb ?? 512;
     if ($("sc-thumb-buf-kb")) $("sc-thumb-buf-kb").value = c.thumb_stream_buffer_kb ?? 64;
@@ -1809,13 +1952,13 @@ async function loadRbacPolicies() {
         </div>
         <button class="btn-ghost small" type="button" data-del-policy="${escapeHtml(p.id)}" style="color:#f87171;border:1px solid rgba(248,113,113,0.28);">Delete</button>
       </div>`;
-    }).join("") || `<div class="muted" style="font-size:0.82rem;">Belum ada policy.</div>`;
+    }).join("") || `<div class="muted" style="font-size:0.82rem;">No policies yet.</div>`;
     list.querySelectorAll("[data-del-policy]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = btn.getAttribute("data-del-policy");
         try {
           await api(`/api/rbac/policies/${encodeURIComponent(id)}`, { method: "DELETE" });
-          showToast("Policy dihapus");
+          showToast("Policy deleted");
           loadRbacPolicies();
         } catch (e) {
           showToast("Gagal hapus policy: " + e.message);
@@ -1889,7 +2032,7 @@ async function loadRbacAudit() {
         <strong>${escapeHtml(l.username)}</strong> · <code>${escapeHtml(l.resource)}:${escapeHtml(l.perm)}</code>
         <span class="muted"> · ${escapeHtml(l.detail || "")} (${escapeHtml((l.created_at || "").slice(0, 19).replace("T", " "))})</span>
       </div>`;
-    }).join("") || `<div class="muted">Belum ada audit log.</div>`;
+    }).join("") || `<div class="muted">No audit logs yet.</div>`;
   } catch (e) {
     box.innerHTML = `<div class="muted">${escapeHtml(e.message)}</div>`;
   }
@@ -1927,7 +2070,7 @@ document.querySelectorAll("[data-sc-mode]").forEach((card) => {
 
 $("sc-mode")?.addEventListener("change", toggleStorageModeFields);
 $("sc-test-btn")?.addEventListener("click", async () => {
-  setStorageStatus("Menguji koneksi storage...", "");
+  setStorageStatus("Testing storage connection...", "");
   try {
     const res = await api("/api/system/storage/test", {
       method: "POST",
@@ -1940,7 +2083,7 @@ $("sc-test-btn")?.addEventListener("click", async () => {
 });
 $("storage-config-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
-  setStorageStatus("Menyimpan konfigurasi...", "");
+  setStorageStatus("Saving configuration...", "");
   try {
     const res = await api("/api/system/storage", {
       method: "PUT",
@@ -1948,7 +2091,7 @@ $("storage-config-form")?.addEventListener("submit", async (e) => {
     });
     setStorageStatus(res.message || "Saved", res.restart_required ? "warn" : "ok");
     $("sc-source-badge").textContent = `source: ${res.config?.config_source || "database"}`;
-    showToast("Konfigurasi storage disimpan!");
+    showToast("Storage configuration saved!");
   } catch (err) {
     setStorageStatus(err.message, "err");
   }
@@ -1989,7 +2132,7 @@ $("rbac-policy-form")?.addEventListener("submit", async (e) => {
     });
     $("rp-name").value = "";
     $("rp-resource").value = "";
-    showToast("Policy ditambahkan");
+    showToast("Policy added");
     loadRbacPolicies();
   } catch (err) {
     showToast("Gagal tambah policy: " + err.message);
@@ -2039,3 +2182,122 @@ $("rbac-sim-form")?.addEventListener("submit", async (e) => {
 });
 
 init();
+
+// ===================== Account Dropdown & Change Password =====================
+function closeAccountDropdowns() {
+  $("account-dropdown")?.classList.add("hidden");
+  $("mobile-account-dropdown")?.classList.add("hidden");
+  $("account-menu-btn")?.setAttribute("aria-expanded", "false");
+  $("mobile-user-btn")?.setAttribute("aria-expanded", "false");
+}
+
+$("account-menu-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const dd = $("account-dropdown");
+  if (!dd) return;
+  const open = dd.classList.toggle("hidden") === false;
+  $("account-menu-btn").setAttribute("aria-expanded", String(open));
+  $("mobile-account-dropdown")?.classList.add("hidden");
+});
+
+$("mobile-user-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const dd = $("mobile-account-dropdown");
+  if (!dd) return;
+  const open = dd.classList.toggle("hidden") === false;
+  $("mobile-user-btn").setAttribute("aria-expanded", String(open));
+  $("account-dropdown")?.classList.add("hidden");
+});
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".account-menu-wrap") && !e.target.closest(".mobile-account-wrap")) {
+    closeAccountDropdowns();
+  }
+});
+
+document.querySelectorAll("[data-dropdown-view]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const view = btn.getAttribute("data-dropdown-view");
+    closeAccountDropdowns();
+    if (view) switchView(view, true);
+  });
+});
+
+$("change-password-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = $("cp-status-msg");
+  const cur = $("cp-current")?.value || "";
+  const next = $("cp-new")?.value || "";
+  const confirm = $("cp-confirm")?.value || "";
+  if (next.length < 4) {
+    if (msg) { msg.textContent = "New password must be at least 4 characters."; msg.className = "console-status err"; }
+    return;
+  }
+  if (next !== confirm) {
+    if (msg) { msg.textContent = "New passwords do not match."; msg.className = "console-status err"; }
+    return;
+  }
+  if (msg) { msg.textContent = "Updating password..."; msg.className = "console-status muted"; }
+  try {
+    const res = await api("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: cur, new_password: next }),
+    });
+    if (msg) { msg.textContent = res.message || "Password updated successfully."; msg.className = "console-status ok"; }
+    $("change-password-form").reset();
+    showToast("Password updated!");
+  } catch (err) {
+    if (msg) { msg.textContent = err.message || "Failed to update password."; msg.className = "console-status err"; }
+  }
+});
+
+// Sync tabs: Manual | USB (iPhone)
+document.querySelectorAll("[data-sync-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const tab = btn.getAttribute("data-sync-tab");
+    document.querySelectorAll("[data-sync-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+    $("sync-tab-manual")?.classList.toggle("hidden", tab !== "manual");
+    $("sync-tab-usb")?.classList.toggle("hidden", tab !== "usb");
+    if (tab === "usb") loadIphoneStatus();
+  });
+});
+
+// Play/Pause momentary flash indicator on mobile single-tap
+function flashPlayIcon(symbol) {
+  const el = $("lb-play-flash");
+  if (!el) return;
+  el.textContent = symbol;
+  el.classList.remove("hidden", "flash");
+  void el.offsetWidth;
+  el.classList.add("flash");
+  setTimeout(() => el.classList.add("hidden"), 480);
+}
+
+// Delete Album confirmation modal handlers
+$("album-del-cancel")?.addEventListener("click", closeDeleteAlbumModal);
+$("album-delete-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("album-delete-modal")) closeDeleteAlbumModal();
+});
+$("album-del-confirm-input")?.addEventListener("input", (e) => {
+  const submit = $("album-del-submit");
+  if (!submit || !pendingDeleteAlbum) return;
+  const match = e.target.value.trim() === pendingDeleteAlbum.name;
+  submit.disabled = !match;
+  submit.style.opacity = match ? "1" : "0.45";
+  submit.style.cursor = match ? "pointer" : "not-allowed";
+});
+$("album-del-submit")?.addEventListener("click", async () => {
+  if (!pendingDeleteAlbum) return;
+  const al = pendingDeleteAlbum;
+  const btn = $("album-del-submit");
+  if (btn) btn.disabled = true;
+  try {
+    await api(`/api/web/albums/${al.id}`, { method: "DELETE" });
+    closeDeleteAlbumModal();
+    showToast(`Deleted album "${al.name}"`);
+    loadAlbums();
+  } catch (err) {
+    showToast("Failed to delete album: " + err.message);
+    if (btn) btn.disabled = false;
+  }
+});

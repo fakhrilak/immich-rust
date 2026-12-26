@@ -43,7 +43,9 @@ fn main() -> anyhow::Result<()> {
         .max_blocking_threads(16)
         .enable_all()
         .build()?;
-    rt.block_on(async_main())
+    let res = rt.block_on(async_main());
+    rt.shutdown_timeout(Duration::from_secs(5));
+    res
 }
 
 async fn async_main() -> anyhow::Result<()> {
@@ -102,12 +104,21 @@ async fn async_main() -> anyhow::Result<()> {
         thumb_sem: Arc::new(Semaphore::new(1)),
     };
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     // Gentle background backfill for any existing videos/HEIC missing thumbnails
     {
         let bf_db = state.db.clone();
         let bf_cfg = state.config.clone();
+        let mut bf_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = bf_rx.changed() => return,
+            }
+            if *bf_rx.borrow() {
+                return;
+            }
             let _ = tokio::task::spawn_blocking(move || {
                 media::cleanup_orphan_uploads(&bf_db, &bf_cfg);
                 if !bf_cfg.is_s3a() {
@@ -130,10 +141,17 @@ async fn async_main() -> anyhow::Result<()> {
     // Background periodic folder / S3A auto-scanner
     if config.scan_interval_secs > 0 {
         let bg_state = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(bg_state.config.scan_interval_secs));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = rx.changed() => break,
+                }
+                if *rx.borrow() {
+                    break;
+                }
                 if let Ok(Some(admin_id)) = bg_state.db.get_first_admin_id() {
                     if let Ok(_guard) = bg_state.scan_lock.try_lock() {
                         let db = bg_state.db.clone();
@@ -167,9 +185,16 @@ async fn async_main() -> anyhow::Result<()> {
     // Background per-user lightweight video proxy generator (720p H.264 +faststart)
     if config.encoded_video_enabled && !config.is_s3a() {
         let enc_state = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(12)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(12)) => {}
+                _ = rx.changed() => return,
+            }
             loop {
+                if *rx.borrow() {
+                    break;
+                }
                 let db = enc_state.db.clone();
                 let cfg = enc_state.config.clone();
                 let did = tokio::task::spawn_blocking(move || {
@@ -178,7 +203,10 @@ async fn async_main() -> anyhow::Result<()> {
                 .await
                 .unwrap_or(0);
                 let sleep_secs = if did > 0 { 5 } else { 60 };
-                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                    _ = rx.changed() => break,
+                }
             }
         });
     }
@@ -186,12 +214,19 @@ async fn async_main() -> anyhow::Result<()> {
     // Continuously process files dropped into ftp/<user>/ by FTP managers or Samba
     if config.ftp_scan_interval_secs > 0 {
         let bg_state = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(
                 bg_state.config.ftp_scan_interval_secs.max(5),
             ));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = rx.changed() => break,
+                }
+                if *rx.borrow() {
+                    break;
+                }
                 let db = bg_state.db.clone();
                 let cfg = bg_state.config.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -215,11 +250,21 @@ async fn async_main() -> anyhow::Result<()> {
     // Keep the Documents (WebDAV home) index in sync with the disk (local/nfs mode)
     if !config.is_s3a() {
         let bg_state = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(8)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+                _ = rx.changed() => return,
+            }
             let mut ticker = interval(Duration::from_secs(300));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = rx.changed() => break,
+                }
+                if *rx.borrow() {
+                    break;
+                }
                 let db = bg_state.db.clone();
                 let cfg = bg_state.config.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -295,8 +340,10 @@ async fn async_main() -> anyhow::Result<()> {
             axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await?;
         let handle = axum_server::Handle::new();
         let shutdown_handle = handle.clone();
+        let tx = shutdown_tx.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
+            let _ = tx.send(true);
             shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
         });
         info!("immich-rs listening on https://{}", addr);
@@ -307,8 +354,12 @@ async fn async_main() -> anyhow::Result<()> {
     } else {
         info!("immich-rs listening on http://{}", addr);
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        let tx = shutdown_tx.clone();
         axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                let _ = tx.send(true);
+            })
             .await?;
     }
 

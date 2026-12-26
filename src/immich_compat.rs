@@ -100,6 +100,11 @@ pub fn compat_router(state: &AppState) -> Router<AppState> {
             "/api/albums/:id/assets",
             axum::routing::put(immich_add_album_assets).delete(immich_remove_album_assets),
         )
+        .route("/api/albums/:id/users", axum::routing::put(immich_add_album_users))
+        .route(
+            "/api/albums/:id/user/:user_id",
+            axum::routing::delete(immich_remove_album_user),
+        )
         // Misc empty endpoints so mobile app loads cleanly
         .route("/api/memories", get(empty_array))
         .route("/api/people", get(empty_people))
@@ -248,7 +253,22 @@ fn asset_to_immich_dto(a: &Asset, dur_ms: i64) -> Value {
     })
 }
 
-fn album_to_immich_dto(al: &Album, owner: &User, assets: Vec<Value>) -> Value {
+fn album_to_immich_dto_with_users(
+    al: &Album,
+    owner: &User,
+    shared_users: &[(User, String)],
+    assets: Vec<Value>,
+) -> Value {
+    let su_json: Vec<Value> = shared_users.iter().map(|(u, _)| user_to_immich_dto(u)).collect();
+    let au_json: Vec<Value> = shared_users
+        .iter()
+        .map(|(u, role)| {
+            json!({
+                "role": role,
+                "user": user_to_immich_dto(u)
+            })
+        })
+        .collect();
     json!({
         "id": al.id,
         "albumName": al.name,
@@ -256,9 +276,9 @@ fn album_to_immich_dto(al: &Album, owner: &User, assets: Vec<Value>) -> Value {
         "createdAt": al.created_at,
         "updatedAt": al.created_at,
         "albumThumbnailAssetId": al.cover_asset_id,
-        "shared": false,
-        "sharedUsers": [],
-        "albumUsers": [],
+        "shared": !shared_users.is_empty(),
+        "sharedUsers": su_json,
+        "albumUsers": au_json,
         "hasSharedLink": false,
         "ownerId": al.user_id,
         "owner": user_to_immich_dto(owner),
@@ -267,6 +287,10 @@ fn album_to_immich_dto(al: &Album, owner: &User, assets: Vec<Value>) -> Value {
         "isActivityEnabled": false,
         "order": "desc"
     })
+}
+
+fn album_to_immich_dto(al: &Album, owner: &User, assets: Vec<Value>) -> Value {
+    album_to_immich_dto_with_users(al, owner, &[], assets)
 }
 
 #[derive(Deserialize)]
@@ -354,7 +378,7 @@ async fn server_about() -> impl IntoResponse {
 async fn server_config(State(state): State<AppState>) -> impl IntoResponse {
     let is_init = state.db.user_count().unwrap_or(0) > 0;
     Json(json!({
-        "loginPageMessage": "Zilog Cloud (Raspberry Pi)",
+        "loginPageMessage": "Zilog Cloud",
         "trashDays": 30,
         "oauthButtonText": "Login with OAuth",
         "isInitialized": is_init,
@@ -465,9 +489,19 @@ async fn server_media_types() -> impl IntoResponse {
     }))
 }
 
-async fn server_statistics(AuthUser(user): AuthUser, State(state): State<AppState>) -> impl IntoResponse {
+fn private_no_store(val: Value) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::VARY, "Authorization, Cookie")
+        .body(Body::from(val.to_string()))
+        .unwrap()
+}
+
+async fn server_statistics(AuthUser(user): AuthUser, State(state): State<AppState>) -> Response {
     let s = state.db.get_stats(&user.id).ok();
-    Json(json!({
+    private_no_store(json!({
         "photos": s.as_ref().map(|x| x.total_images).unwrap_or(0),
         "videos": s.as_ref().map(|x| x.total_videos).unwrap_or(0),
         "usage": s.as_ref().map(|x| x.total_bytes).unwrap_or(0),
@@ -485,8 +519,8 @@ async fn auth_status() -> impl IntoResponse {
     Json(json!({ "password": true, "pinCode": false }))
 }
 
-async fn users_me(AuthUser(user): AuthUser) -> impl IntoResponse {
-    Json(user_to_immich_dto(&user))
+async fn users_me(AuthUser(user): AuthUser) -> Response {
+    private_no_store(user_to_immich_dto(&user))
 }
 
 async fn users_me_preferences() -> impl IntoResponse {
@@ -506,10 +540,14 @@ async fn users_me_preferences() -> impl IntoResponse {
     }))
 }
 
-async fn immich_list_users(AuthUser(user): AuthUser, State(state): State<AppState>) -> impl IntoResponse {
-    let users = state.db.list_users().unwrap_or_else(|_| vec![user]);
+async fn immich_list_users(AuthUser(user): AuthUser, State(state): State<AppState>) -> Response {
+    let users = if user.role == "admin" {
+        state.db.list_users().unwrap_or_else(|_| vec![user])
+    } else {
+        vec![user]
+    };
     let arr: Vec<Value> = users.iter().map(user_to_immich_dto).collect();
-    Json(arr)
+    private_no_store(Value::Array(arr))
 }
 
 async fn immich_upload_asset(
@@ -1001,6 +1039,8 @@ async fn timeline_bucket(
 #[derive(Deserialize)]
 struct SyncStreamRequest {
     types: Option<Vec<String>>,
+    #[serde(default)]
+    reset: Option<bool>,
 }
 
 fn to_base64(input: &[u8]) -> String {
@@ -1046,6 +1086,16 @@ async fn sync_stream(
 
     let mut lines = String::new();
 
+    if req.reset == Some(true) {
+        let reset_ev = json!({
+            "type": "SyncResetV1",
+            "data": {},
+            "ack": format!("reset-{}", user.id)
+        });
+        lines.push_str(&reset_ev.to_string());
+        lines.push('\n');
+    }
+
     let (has_profile, _profile_path, profile_changed_at) = user_profile_info(&user);
 
     if wants("AuthUsersV1") || wants("AuthUsersV2") {
@@ -1071,7 +1121,7 @@ async fn sync_stream(
                 "quotaUsageInBytes": 0,
                 "pinCode": Value::Null
             },
-            "ack": "auth-user-1"
+            "ack": format!("auth-user-{}", user.id)
         });
         lines.push_str(&ev.to_string());
         lines.push('\n');
@@ -1089,7 +1139,7 @@ async fn sync_stream(
                 "hasProfileImage": has_profile,
                 "deletedAt": Value::Null
             },
-            "ack": "user-1"
+            "ack": format!("user-{}", user.id)
         });
         lines.push_str(&ev.to_string());
         lines.push('\n');
@@ -1200,14 +1250,15 @@ async fn sync_stream(
         }
     }
 
+    let albums = state.db.list_albums(&user.id).unwrap_or_default();
     if wants("AlbumsV1") || wants("AlbumsV2") {
         let ev_type = if wants("AlbumsV2") {
             "AlbumV2"
         } else {
             "AlbumV1"
         };
-        let albums = state.db.list_albums(&user.id).unwrap_or_default();
         for al in &albums {
+            let shared_users = state.db.list_album_users(&al.id).unwrap_or_default();
             let ev = json!({
                 "type": ev_type,
                 "data": {
@@ -1219,39 +1270,64 @@ async fn sync_stream(
                     "updatedAt": al.created_at,
                     "thumbnailAssetId": al.cover_asset_id,
                     "isActivityEnabled": false,
-                    "order": "desc"
+                    "order": "desc",
+                    "shared": !shared_users.is_empty()
                 },
-                "ack": format!("album-{}", al.id)
+                "ack": format!("album-{}-{}", user.id, al.id)
             });
             lines.push_str(&ev.to_string());
             lines.push('\n');
+        }
+    }
 
-            if wants("AlbumAssetsV1") || wants("AlbumToAssetsV1") {
-                if let Ok(aids) = state.db.list_album_asset_ids(&al.id) {
-                    for aid in aids {
-                        let ev2 = json!({
-                            "type": "AlbumToAssetV1",
-                            "data": {
-                                "albumId": al.id,
-                                "assetId": aid
-                            },
-                            "ack": format!("aa-{}-{}", al.id, aid)
-                        });
-                        lines.push_str(&ev2.to_string());
-                        lines.push('\n');
-                    }
+    if wants("AlbumAssetsV1") || wants("AlbumToAssetsV1") {
+        for al in &albums {
+            if let Ok(aids) = state.db.list_album_asset_ids(&al.id) {
+                for aid in aids {
+                    let ev2 = json!({
+                        "type": "AlbumToAssetV1",
+                        "data": {
+                            "albumId": al.id,
+                            "assetId": aid
+                        },
+                        "ack": format!("aa-{}-{}-{}", user.id, al.id, aid)
+                    });
+                    lines.push_str(&ev2.to_string());
+                    lines.push('\n');
                 }
             }
         }
     }
 
-    let complete = json!({ "type": "SyncCompleteV1", "data": {}, "ack": "complete" });
+    if wants("AlbumUsersV1") {
+        for al in &albums {
+            if let Ok(shared_users) = state.db.list_album_users(&al.id) {
+                for (su, role) in shared_users {
+                    let ev_u = json!({
+                        "type": "AlbumUserV1",
+                        "data": {
+                            "albumId": al.id,
+                            "userId": su.id,
+                            "role": role
+                        },
+                        "ack": format!("au-{}-{}-{}", user.id, al.id, su.id)
+                    });
+                    lines.push_str(&ev_u.to_string());
+                    lines.push('\n');
+                }
+            }
+        }
+    }
+
+    let complete = json!({ "type": "SyncCompleteV1", "data": {}, "ack": format!("complete-{}", user.id) });
     lines.push_str(&complete.to_string());
     lines.push('\n');
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/jsonlines+json")
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::VARY, "Authorization, Cookie")
         .body(Body::from(lines))
         .unwrap()
 }
@@ -1259,20 +1335,23 @@ async fn sync_stream(
 async fn immich_list_albums(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
-) -> impl IntoResponse {
+) -> Response {
     let albums = state.db.list_albums(&user.id).unwrap_or_default();
     let out: Vec<Value> = albums
         .iter()
-        .map(|al| album_to_immich_dto(al, &user, vec![]))
+        .map(|al| {
+            let shared_users = state.db.list_album_users(&al.id).unwrap_or_default();
+            album_to_immich_dto_with_users(al, &user, &shared_users, vec![])
+        })
         .collect();
-    Json(out)
+    private_no_store(Value::Array(out))
 }
 
 async fn immich_get_album(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<Response, StatusCode> {
     let albums = state
         .db
         .list_albums(&user.id)
@@ -1281,6 +1360,7 @@ async fn immich_get_album(
         .into_iter()
         .find(|a| a.id == id)
         .ok_or(StatusCode::NOT_FOUND)?;
+    let shared_users = state.db.list_album_users(&al.id).unwrap_or_default();
     let assets = state
         .db
         .list_assets(&user.id, false, None, None, Some(&id), 5000, 0)
@@ -1290,7 +1370,12 @@ async fn immich_get_album(
         .iter()
         .map(|a| asset_to_immich_dto(a, dmap.get(&a.id).copied().unwrap_or(0)))
         .collect();
-    Ok(Json(album_to_immich_dto(&al, &user, asset_dtos)))
+    Ok(private_no_store(album_to_immich_dto_with_users(
+        &al,
+        &user,
+        &shared_users,
+        asset_dtos,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -1366,6 +1451,78 @@ async fn immich_delete_album(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err((StatusCode::NOT_FOUND, "Album not found".into()))
+    }
+}
+
+#[derive(Deserialize)]
+struct ImmichAlbumUserEntry {
+    #[serde(rename = "userId")]
+    user_id: String,
+    #[serde(default = "default_album_role")]
+    role: String,
+}
+
+fn default_album_role() -> String {
+    "editor".to_string()
+}
+
+#[derive(Deserialize)]
+struct ImmichAddAlbumUsersRequest {
+    #[serde(rename = "albumUsers", default)]
+    album_users: Vec<ImmichAlbumUserEntry>,
+}
+
+async fn immich_add_album_users(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ImmichAddAlbumUsersRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let pairs: Vec<(String, String)> = req
+        .album_users
+        .into_iter()
+        .map(|u| (u.user_id, u.role))
+        .collect();
+    let ok = state
+        .db
+        .add_album_users(&id, &user.id, &pairs)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !ok {
+        return Err((StatusCode::FORBIDDEN, "Only album owner can share".into()));
+    }
+    let al = state
+        .db
+        .list_albums(&user.id)
+        .ok()
+        .and_then(|v| v.into_iter().find(|a| a.id == id))
+        .ok_or((StatusCode::NOT_FOUND, "Album not found".into()))?;
+    let shared_users = state.db.list_album_users(&al.id).unwrap_or_default();
+    Ok(private_no_store(album_to_immich_dto_with_users(
+        &al,
+        &user,
+        &shared_users,
+        vec![],
+    )))
+}
+
+async fn immich_remove_album_user(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path((id, target_user_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let target = if target_user_id == "me" {
+        user.id.clone()
+    } else {
+        target_user_id
+    };
+    let ok = state
+        .db
+        .remove_album_user(&id, &user.id, &target)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if ok {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, "Album user not found".into()))
     }
 }
 

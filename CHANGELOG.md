@@ -3,6 +3,65 @@
 Semua perubahan penting pada `immich-rs` dicatat di file ini.
 Format mengacu pada [Semantic Versioning](https://semver.org/): setiap kali selesai build/perubahan fitur, naikkan versi minor/patch di `Cargo.toml` dan catat ringkasannya di sini.
 
+## [0.3.30] - 2026-12-26
+### Fixed
+- **Skip repeated proxy encoding on corrupt videos** (`src/media.rs`):
+  - Recorded failed video proxy encodes (`<asset_id>:<file_size>`) in `<data_dir>/proxy_failed.txt` so `encode_next_video_proxy()` no longer retries broken files (e.g. `moov atom not found`) on every background pass. Automatically retries if a file's size changes.
+
+## [0.3.29] - 2026-12-26
+### Fixed / Features
+- **Immich mobile Albums & Shared Albums** (`src/db.rs`, `src/immich_compat.rs`):
+  - Fixed `sync_stream()` so `AlbumToAssetV1` links are emitted even when requested separately from `AlbumsV1`/`AlbumsV2` (previously nested, causing albums to appear missing/empty in the Immich mobile app).
+  - Added `album_users` table + `PUT /api/albums/:id/users` & `DELETE /api/albums/:id/user/:user_id` endpoints, `AlbumUserV1` sync events, and real `shared`/`sharedUsers`/`albumUsers` fields in album DTOs so album sharing works in Immich mobile.
+  - Updated `list_albums()` and `list_assets(..., Some(album_id))` to include shared albums and their assets.
+- **Sync defaults & English cleanup** ([index.html](file:///root/immich-rust/web/index.html), [app.js](file:///root/immich-rust/web/app.js)):
+  - Made **USB (iPhone)** the default active tab on the Sync page.
+  - Translated remaining Indonesian strings in saved iPhones / cancel / error messages to English.
+- **Albums UI redesign + Delete confirmation modal** ([index.html](file:///root/immich-rust/web/index.html), [app.js](file:///root/immich-rust/web/app.js), [styles.css](file:///root/immich-rust/web/styles.css)):
+  - Redesigned album cards with rounded square covers, gradient title/count overlay, and floating trash icon button.
+  - Replaced native `confirm()` with a glassmorphic modal requiring the user to type the album name to delete.
+- **Clean mobile video player** ([app.js](file:///root/immich-rust/web/app.js), [styles.css](file:///root/immich-rust/web/styles.css)):
+  - Disabled native mobile browser `controls` overlay on videos (removes play/pause/rotate clutter); single-tap now toggles play/pause with a momentary flash indicator, double-tap toggles Favorite with heart burst.
+
+## [0.3.28] - 2026-12-26
+### UI Polish
+- **Minimal Sync UI split into 2 tabs** ([index.html](file:///root/immich-rust/web/index.html), [app.js](file:///root/immich-rust/web/app.js), [styles.css](file:///root/immich-rust/web/styles.css)):
+  - Separated **Manual** (compact 3-stat strip + clean `Select Media` card) and **USB (iPhone)** (minimal glass card with clean device rows, status dot, and action pills) using segmented tabs.
+  - Translated all remaining Indonesian strings in `iPhone USB` UI/toasts to English.
+- **Buttery Instagram-style mobile lightbox** ([app.js](file:///root/immich-rust/web/app.js), [styles.css](file:///root/immich-rust/web/styles.css)):
+  - Added GPU-accelerated continuous finger-drag tracking (`touchmove` `translate3d` + opacity fade) with snappy vertical next/prev transitions and horizontal swipe-to-close.
+  - Added Instagram-style **double-tap to Favorite** with animated heart burst overlay.
+
+## [0.3.27] - 2026-12-26
+### UI Redesign & Account Settings
+- **Redesigned Sidebar & Account Dropdown** ([index.html](file:///root/immich-rust/web/index.html), [styles.css](file:///root/immich-rust/web/styles.css), [app.js](file:///root/immich-rust/web/app.js)):
+  - Modernized desktop sidebar (`Explore` / `Library`) with stacked vertical stats (`Photos`, `Videos`, `Storage` on separate rows instead of 1 line).
+  - Replaced standalone Logout button with a glassmorphic **Account Pill Dropdown** (desktop sidebar & mobile topbar avatar) containing **Sync & Import**, **System & Library**, **Settings**, and **Sign Out**.
+  - Cleaned mobile bottom navigation bar to 5 Instagram-style tabs (`Photos`, `Videos`, `Favorites`, `Albums`, `Blog`).
+- **Change Password & Settings View** (`src/db.rs`, `src/routes.rs`, `web/index.html`, `web/app.js`):
+  - Added `POST /api/auth/change-password` (Argon2id verification of current password + hash update).
+  - Added clean `#view-settings` page (`/settings`) with account summary and Change Password form.
+- **Dynamic CPU Model Detection** (`src/routes.rs`, `web/app.js`):
+  - `/api/stats` now reads real CPU model from `/proc/cpuinfo` (`cpu_model`); hardcoded `Raspberry Pi 3B` label removed from UI & mobile login message.
+- **Mobile Web Lightbox Gestures** (`web/app.js`):
+  - Horizontal swipe left/right now **closes** the photo/video viewer; vertical swipe up/down browses next/previous like Instagram Reels.
+- **100% English UI**: translated remaining Indonesian labels, placeholders, and toast messages in `web/index.html` and `web/app.js`.
+
+## [0.3.26] - 2026-12-26
+### Fixed / Security
+- **Isolasi akun saat login ulang di Immich HP (`src/immich_compat.rs`, `src/routes.rs`)**:
+  - `sync_stream()` kini meng-scope seluruh `ack` ID dengan `user.id` (`auth-user-<id>`, `user-<id>`, `complete-<id>`), bukan hardcoded `auth-user-1` / `user-1` / `complete`.
+  - Mendukung field `reset: true` pada `POST /api/sync/stream` dengan mengirim event `SyncResetV1` agar database lokal di aplikasi Immich HP membersihkan data akun sebelumnya.
+  - `immich_list_users()` (`GET /api/users`) kini hanya mengembalikan semua user untuk `admin`; user biasa hanya menerima data dirinya sendiri.
+  - Menambahkan `Cache-Control: private, no-store` + `Vary: Authorization, Cookie` pada `/api/sync/stream`, `/api/users/me`, `/api/users`, dan `/api/server/statistics`, serta mengubah `serve_thumb()` dari `public` → `private` + `Vary: Authorization, Cookie`.
+- Menambahkan regression test [test_10_mobile_account_isolation.sh](file:///root/immich-rust/tests/test_10_mobile_account_isolation.sh).
+
+### UI Redesign (Mobile Instagram Reels-style)
+- **Lightbox / Video viewer mobile** ([app.js](file:///root/immich-rust/web/app.js), [styles.css](file:///root/immich-rust/web/styles.css)):
+  - Mendukung **geser vertikal ke atas/bawah** (*swipe up = next*, *swipe down = prev*) seperti Instagram Reels lengkap dengan animasi `reelSlideUp` / `reelSlideDown` (tetap mendukung swipe kiri/kanan).
+  - Header & action bar mobile kini **overlay transparan bergradien** full-bleed di atas video/foto (tanpa bar solid yang memotong layar), dan tombol panah samping disembunyikan di mode HP.
+  - Sticky frosted `.date-header` dan grid 3 kolom edge-to-edge (`gap: 1.5px`) seperti Instagram.
+
 ## [0.3.25] - 2026-12-25
 ### Performance / UI
 - **Prefetch video 1 MiB di Lightbox (`web/app.js`)**: saat membuka item di lightbox, browser otomatis mem-prefetch **1 MiB pertama** (`Range: bytes=0-1048575`, prioritas rendah) dari video **berikutnya & sebelumnya** ke cache browser (tidak menyentuh gambar).

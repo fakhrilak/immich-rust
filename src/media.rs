@@ -466,6 +466,28 @@ fn is_hdr_video(path: &str) -> bool {
 /// Uses HDR->SDR Hable tone-mapping (`zscale` + `tonemap`) for iPhone HDR/HLG/BT.2020 videos
 /// so whites and highlights match the original video colors accurately.
 /// Returns the number of proxies encoded in this pass (at most 1 to stay gentle on CPU).
+fn failed_proxy_marker_path(config: &Config) -> PathBuf {
+    config.data_dir.join("proxy_failed.txt")
+}
+
+fn load_failed_proxies(config: &Config) -> std::collections::HashSet<String> {
+    let path = failed_proxy_marker_path(config);
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn record_failed_proxy(config: &Config, key: &str) {
+    let path = failed_proxy_marker_path(config);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", key);
+    }
+}
+
 pub fn encode_next_video_proxy(db: &Database, config: &Config) -> usize {
     if !config.encoded_video_enabled || config.is_s3a() {
         return 0;
@@ -477,6 +499,7 @@ pub fn encode_next_video_proxy(db: &Database, config: &Config) -> usize {
     let max_h = config.encoded_video_height.max(360);
     let crf = config.encoded_video_crf.to_string();
     let preset = config.encoded_video_preset.clone();
+    let mut failed = load_failed_proxies(config);
 
     for user in users {
         let Ok(assets) = db.list_assets(&user.id, false, Some("video"), None, None, 2000, 0) else {
@@ -484,6 +507,10 @@ pub fn encode_next_video_proxy(db: &Database, config: &Config) -> usize {
         };
         for asset in assets {
             if asset.file_size < min_bytes {
+                continue;
+            }
+            let fail_key = format!("{}:{}", asset.id, asset.file_size);
+            if failed.contains(&fail_key) {
                 continue;
             }
             let src = Path::new(&asset.original_path);
@@ -574,6 +601,12 @@ pub fn encode_next_video_proxy(db: &Database, config: &Config) -> usize {
                 }
             }
             let _ = fs::remove_file(&tmp);
+            warn!(
+                "Video proxy encode failed for {} ({}); skipping future retries until file changes",
+                asset.filename, fail_key
+            );
+            record_failed_proxy(config, &fail_key);
+            failed.insert(fail_key);
         }
     }
     0
