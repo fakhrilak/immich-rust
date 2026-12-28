@@ -10,11 +10,12 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path as StdPath, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
 };
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -79,12 +80,121 @@ fn tool_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn run_cmd_output_with_timeout(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{} spawn failed: {}", bin, e))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = std::io::Read::read_to_end(r, &mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = std::io::Read::read_to_end(r, &mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("{} timed out after {}s", bin, timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} wait failed: {}", bin, e));
+            }
+        }
+    }
+}
+
 fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let out = run_cmd_output_with_timeout(bin, args, Duration::from_secs(10)).ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
         None
+    }
+}
+
+fn is_udid_paired(udid: &str) -> bool {
+    run_cmd_output_with_timeout("idevicepair", &["-u", udid, "validate"], Duration::from_secs(10))
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn unmount_path(path: &StdPath) {
+    let p = path.to_string_lossy();
+    let ok = run_cmd_output_with_timeout("fusermount", &["-u", &p], Duration::from_secs(5))
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = run_cmd_output_with_timeout("fusermount", &["-uz", &p], Duration::from_secs(5))
+            .or_else(|_| run_cmd_output_with_timeout("umount", &["-l", &p], Duration::from_secs(5)));
+    }
+}
+
+/// Cleans up orphaned `/tmp/immich-iphone-*` FUSE mounts left behind by prior crashes/restarts.
+fn cleanup_stale_mounts() {
+    let tmp = std::env::temp_dir();
+    let Ok(rd) = fs::read_dir(&tmp) else {
+        return;
+    };
+    let active_jids: HashSet<String> = jobs_store()
+        .lock()
+        .map(|g| {
+            g.values()
+                .filter(|e| e.snapshot.state == "running")
+                .map(|e| e.snapshot.job_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(jid) = name.strip_prefix("immich-iphone-") {
+            if active_jids.contains(jid) {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                warn!("Cleaning up stale iPhone mount dir: {}", p.display());
+                unmount_path(&p);
+                let _ = fs::remove_dir(&p);
+            }
+        }
     }
 }
 
@@ -98,11 +208,7 @@ pub fn list_connected_devices() -> Vec<IphoneDevice> {
         if udid.is_empty() {
             continue;
         }
-        let paired = Command::new("idevicepair")
-            .args(["-u", udid, "validate"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let paired = is_udid_paired(udid);
         let name = if paired {
             run_cmd_stdout("ideviceinfo", &["-u", udid, "-k", "DeviceName"])
         } else {
@@ -136,8 +242,7 @@ struct MountGuard {
 
 impl Drop for MountGuard {
     fn drop(&mut self) {
-        let _ = Command::new("fusermount").args(["-u", &self.path.to_string_lossy()]).status()
-            .or_else(|_| Command::new("umount").arg(&self.path).status());
+        unmount_path(&self.path);
         let _ = fs::remove_dir(&self.path);
     }
 }
@@ -153,19 +258,12 @@ fn video_decode_ok(path: &StdPath) -> bool {
     if !matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "mkv" | "webm") {
         return true;
     }
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &path.to_string_lossy(),
-            "-t",
-            "2",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output();
+    let path_str = path.to_string_lossy().to_string();
+    let out = run_cmd_output_with_timeout(
+        "ffmpeg",
+        &["-v", "error", "-i", &path_str, "-t", "2", "-f", "null", "-"],
+        Duration::from_secs(30),
+    );
     match out {
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
@@ -174,13 +272,14 @@ fn video_decode_ok(path: &StdPath) -> bool {
                 && !stderr.contains("Invalid data found")
                 && !stderr.contains("Error splitting the input")
         }
-        Err(_) => true, // ffmpeg unavailable; don't block copy
+        Err(_) => true, // ffmpeg unavailable or timed out; don't hang copy
     }
 }
 
 /// Copies a single file from iPhone into `dest` with integrity checks and up to 3 attempts.
-/// Prefers `afcclient` for real USB devices (fast ~18 MB/s and deterministic SHA-256) and
-/// falls back to `fs::copy` over the single-threaded `ifuse -s` mount.
+/// Prefers `afcclient` for real USB devices (fast ~18 MB/s and deterministic SHA-256) with a
+/// hard timeout so a stalled USB/AFC session cannot hang forever, and falls back to `fs::copy`
+/// over the single-threaded `ifuse -s` mount.
 fn copy_iphone_file_with_retry(
     src: &StdPath,
     dest: &StdPath,
@@ -190,6 +289,8 @@ fn copy_iphone_file_with_retry(
 ) -> Result<u64, String> {
     let use_afc = !udid.is_empty() && !udid.starts_with("MOCK-") && tool_exists("afcclient");
     let afc_remote = format!("/DCIM/{}", rel_path.trim_start_matches('/'));
+    let afc_timeout = Duration::from_secs(((src_len / 500_000) + 90).clamp(90, 600));
+    let dest_str = dest.to_string_lossy().to_string();
     let max_attempts = 3usize;
     let mut last_err = String::new();
 
@@ -197,21 +298,23 @@ fn copy_iphone_file_with_retry(
         let _ = fs::remove_file(dest);
         // Attempt 1 & 2 prefer afcclient; final attempt falls back to ifuse -s fs::copy.
         let copy_res: Result<u64, String> = if use_afc && attempt < max_attempts {
-            match Command::new("afcclient")
-                .args([
-                    "-u",
-                    udid,
-                    "get",
-                    &afc_remote,
-                    &dest.to_string_lossy(),
-                ])
-                .status()
-            {
-                Ok(st) if st.success() => fs::metadata(dest)
+            match run_cmd_output_with_timeout(
+                "afcclient",
+                &["-u", udid, "get", &afc_remote, &dest_str],
+                afc_timeout,
+            ) {
+                Ok(out) if out.status.success() => fs::metadata(dest)
                     .map(|m| m.len())
                     .map_err(|e| format!("stat dest after afcclient: {}", e)),
-                Ok(st) => Err(format!("afcclient exit {:?}", st.code())),
-                Err(e) => Err(format!("afcclient exec: {}", e)),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if stderr.is_empty() {
+                        Err(format!("afcclient exit {:?}", out.status.code()))
+                    } else {
+                        Err(format!("afcclient exit {:?}: {}", out.status.code(), stderr))
+                    }
+                }
+                Err(e) => Err(e),
             }
         } else {
             fs::copy(src, dest).map_err(|e| format!("ifuse copy: {}", e))
@@ -278,6 +381,7 @@ pub fn import_from_dir(
     }
 
     let mut processed = 0usize;
+    let mut consecutive_io_errors = 0usize;
     for src in files {
         if cancel.load(Ordering::Relaxed) {
             update_job(job_id, |s| {
@@ -310,15 +414,10 @@ pub fn import_from_dir(
 
         update_job(job_id, |s| s.current_file = Some(fname.clone()));
 
-        let dest = ftp_root.join(&fname);
-        if dest.exists() {
-            let same_size = fs::metadata(&src).ok().map(|m| m.len())
-                == fs::metadata(&dest).ok().map(|m| m.len());
-            if same_size {
-                update_job(job_id, |s| s.skipped += 1);
-                continue;
-            }
-        }
+        // Stage into a hidden dotfile inside ftp_root so the periodic FTP inbox watcher
+        // (`process_ftp_inbox`, which ignores dotfiles) never races or deletes files mid-copy,
+        // while keeping the original extension for `classify_media` / `ffmpeg`.
+        let dest = ftp_root.join(format!(".iphone-{}-{}", job_id, fname));
 
         let src_len = fs::metadata(&src).ok().map(|m| m.len()).unwrap_or(0);
         let src_mtime_iso = fs::metadata(&src)
@@ -328,10 +427,11 @@ pub fn import_from_dir(
 
         match copy_iphone_file_with_retry(&src, &dest, udid, &rel_path, src_len) {
             Ok(_copied_len) => {
+                consecutive_io_errors = 0;
                 update_job(job_id, |s| s.copied += 1);
                 // Immediately ingest the finished copy using the iPhone file's original mtime
                 // as fallback when EXIF/QuickTime capture date is missing (so files don't land on Today).
-                match media::ingest_and_organize_dated_opts(
+                let ingest_res = media::ingest_and_organize_dated_opts(
                     db,
                     config,
                     &user.id,
@@ -344,7 +444,9 @@ pub fn import_from_dir(
                         taken_at_override: src_mtime_iso,
                         ..Default::default()
                     },
-                ) {
+                );
+                let _ = fs::remove_file(&dest);
+                match ingest_res {
                     Ok(media::PrehashedIngest::Created(asset)) => {
                         media::finalize_ingested_asset(db, config, &asset);
                         if config.is_s3a() {
@@ -371,14 +473,29 @@ pub fn import_from_dir(
                 }
             }
             Err(e) => {
+                let _ = fs::remove_file(&dest);
                 warn!("iPhone copy failed for {}: {}", fname, e);
                 update_job(job_id, |s| s.errors += 1);
                 let is_real_usb = !udid.is_empty() && !udid.starts_with("MOCK-");
-                let looks_disconnected =
-                    e.contains("os error 5") || e.contains("Input/output error") || !is_udid_connected(udid);
-                if is_real_usb && looks_disconnected {
-                    let msg = "Koneksi iPhone terputus saat proses sync".to_string();
-                    warn!("iPhone {} disconnected mid-sync; aborting job {}", udid, job_id);
+                let is_transport_err = e.contains("os error 5")
+                    || e.contains("Input/output error")
+                    || e.contains("timed out")
+                    || e.contains("Broken pipe")
+                    || e.contains("afcclient exit");
+                if is_transport_err {
+                    consecutive_io_errors += 1;
+                }
+                let disconnected = is_real_usb && !is_udid_connected(udid);
+                if is_real_usb && (disconnected || consecutive_io_errors >= 3) {
+                    let msg = if disconnected {
+                        "Koneksi iPhone terputus saat proses sync".to_string()
+                    } else {
+                        format!(
+                            "Koneksi USB/AFC bermasalah ({}x berturut-turut: {}) — akan otomatis retry",
+                            consecutive_io_errors, e
+                        )
+                    };
+                    warn!("iPhone {} sync aborted ({}); job {}", udid, msg, job_id);
                     update_job(job_id, |s| {
                         s.processed = processed;
                         s.current_file = None;
@@ -386,10 +503,12 @@ pub fn import_from_dir(
                         s.error = Some(msg.clone());
                         s.finished_at = Some(Utc::now().to_rfc3339());
                     });
-                    let u = udid.to_string();
-                    std::thread::spawn(move || {
-                        play_disconnect_alarm(&u, 30);
-                    });
+                    if disconnected {
+                        let u = udid.to_string();
+                        std::thread::spawn(move || {
+                            play_disconnect_alarm(&u, 30);
+                        });
+                    }
                     return Err(msg);
                 }
             }
@@ -549,14 +668,25 @@ fn play_chime_until_unplugged(udid: &str, stop: &AtomicBool) {
     let _ = fs::remove_file(&wav_path);
 }
 
-fn has_running_job_for_udid(udid: &str) -> bool {
+fn get_running_job_for_udid(udid: &str) -> Option<ImportJobSnapshot> {
     jobs_store()
         .lock()
-        .map(|g| {
-            g.values()
-                .any(|e| e.snapshot.udid == udid && e.snapshot.state == "running")
-        })
-        .unwrap_or(false)
+        .ok()?
+        .values()
+        .find(|e| e.snapshot.udid == udid && e.snapshot.state == "running")
+        .map(|e| e.snapshot.clone())
+}
+
+fn has_running_job_for_udid(udid: &str) -> bool {
+    get_running_job_for_udid(udid).is_some()
+}
+
+fn get_job_state(job_id: &str) -> Option<String> {
+    jobs_store()
+        .lock()
+        .ok()?
+        .get(job_id)
+        .map(|e| e.snapshot.state.clone())
 }
 
 fn spawn_iphone_import_job(
@@ -614,23 +744,60 @@ fn spawn_iphone_import_job(
                 });
                 return;
             }
-            let status = Command::new("ifuse")
-                .args(["-u", &udid, "-s", &mount_dir.to_string_lossy()])
-                .status();
-            match status {
-                Ok(st) if st.success() => {
-                    let _guard = MountGuard {
-                        path: mount_dir.clone(),
-                    };
-                    let dcim = mount_dir.join("DCIM");
-                    let target = if dcim.exists() { dcim } else { mount_dir.clone() };
+            let mount_str = mount_dir.to_string_lossy().to_string();
+            let mut mount_err = String::new();
+            let mut mounted = false;
+            for attempt in 1..=3usize {
+                unmount_path(&mount_dir);
+                let _ = fs::create_dir_all(&mount_dir);
+                match run_cmd_output_with_timeout(
+                    "ifuse",
+                    &["-u", &udid, "-s", &mount_str],
+                    Duration::from_secs(20),
+                ) {
+                    Ok(out) if out.status.success() => {
+                        mounted = true;
+                        break;
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        mount_err = format!(
+                            "ifuse mount failed (exit {:?}{}). Ensure iPhone is unlocked & trusted.",
+                            out.status.code(),
+                            if stderr.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", stderr)
+                            }
+                        );
+                    }
+                    Err(e) => {
+                        mount_err = format!("ifuse error: {}", e);
+                    }
+                }
+                warn!(
+                    "ifuse mount attempt {}/3 failed for {}: {}",
+                    attempt, udid, mount_err
+                );
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            }
+
+            if mounted {
+                let _guard = MountGuard {
+                    path: mount_dir.clone(),
+                };
+                let dcim = mount_dir.join("DCIM");
+                let target = if dcim.exists() { dcim } else { mount_dir.clone() };
+                if let Err(e) = fs::read_dir(&target) {
+                    Err(format!("Mounted iPhone DCIM unreadable: {}", e))
+                } else {
                     import_from_dir(&db, &cfg, &user, &target, &udid, &jid, &cancel)
                 }
-                Ok(st) => Err(format!(
-                    "ifuse mount failed (exit {:?}). Ensure iPhone is unlocked & trusted.",
-                    st.code()
-                )),
-                Err(e) => Err(format!("ifuse error: {}", e)),
+            } else {
+                let _ = fs::remove_dir(&mount_dir);
+                Err(mount_err)
             }
         };
 
@@ -646,11 +813,28 @@ fn spawn_iphone_import_job(
     snapshot
 }
 
-/// Background watcher: when a remembered iPhone (`auto_sync = 1`) is freshly plugged in,
-/// automatically start syncing it to its owner user's account.
+#[derive(Default)]
+struct DeviceWatchState {
+    last_job_id: Option<String>,
+    completed: bool,
+    retry_count: u32,
+    next_retry_at: Option<Instant>,
+    logged_waiting_unlock: bool,
+}
+
+/// Self-healing background watcher:
+/// - Cleans up orphaned `/tmp/immich-iphone-*` mounts on startup.
+/// - Automatically starts syncing remembered iPhones (`auto_sync = 1`).
+/// - If plugged in while locked/unpaired, keeps watching and starts automatically as soon as unlocked.
+/// - If a sync job fails (e.g. USB/AFC glitch, `ifuse` mount error, or `afcclient` timeout) while the
+///   iPhone is still connected, automatically retries with exponential backoff (30s -> 60s -> 120s -> 240s -> 300s)
+///   and resumes from already-imported files without re-copying.
 pub async fn run_usb_auto_sync_watcher(state: AppState) {
-    let mut prev_connected: HashSet<String> = HashSet::new();
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(8));
+    let _ = tokio::task::spawn_blocking(cleanup_stale_mounts).await;
+    let mut watched: HashMap<String, DeviceWatchState> = HashMap::new();
+    let mut ticker = tokio::time::interval(Duration::from_secs(8));
+    const MAX_AUTO_RETRIES: u32 = 5;
+
     loop {
         ticker.tick().await;
         if !tool_exists("idevice_id") {
@@ -669,10 +853,58 @@ pub async fn run_usb_auto_sync_watcher(state: AppState) {
         .await
         .unwrap_or_default();
 
-        for udid in now_connected.difference(&prev_connected) {
+        // Reset session state for unplugged devices so replugging always starts fresh.
+        watched.retain(|udid, _| now_connected.contains(udid));
+
+        for udid in &now_connected {
             if has_running_job_for_udid(udid) {
                 continue;
             }
+
+            let entry = watched.entry(udid.clone()).or_default();
+
+            // Reconcile outcome of the previous job for this connected session.
+            if let Some(prev_jid) = entry.last_job_id.take() {
+                match get_job_state(&prev_jid).as_deref() {
+                    Some("done") | Some("cancelled") => {
+                        entry.completed = true;
+                        entry.retry_count = 0;
+                        entry.next_retry_at = None;
+                        continue;
+                    }
+                    Some("failed") => {
+                        if entry.retry_count < MAX_AUTO_RETRIES {
+                            let backoff_secs = (30u64 << entry.retry_count).min(300);
+                            entry.retry_count += 1;
+                            entry.next_retry_at =
+                                Some(Instant::now() + Duration::from_secs(backoff_secs));
+                            warn!(
+                                "iPhone {} auto-sync job {} failed; scheduling self-healing retry {}/{} in {}s",
+                                udid, prev_jid, entry.retry_count, MAX_AUTO_RETRIES, backoff_secs
+                            );
+                            let _ = tokio::task::spawn_blocking(cleanup_stale_mounts).await;
+                        } else {
+                            warn!(
+                                "iPhone {} reached max self-healing retries ({}); waiting for replug",
+                                udid, MAX_AUTO_RETRIES
+                            );
+                            entry.completed = true;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            if entry.completed {
+                continue;
+            }
+            if let Some(at) = entry.next_retry_at {
+                if Instant::now() < at {
+                    continue;
+                }
+            }
+
             let Ok(Some((_, user_id, username, _, auto_sync, _))) =
                 state.db.get_iphone_trusted(udid)
             else {
@@ -681,41 +913,53 @@ pub async fn run_usb_auto_sync_watcher(state: AppState) {
             if !auto_sync {
                 continue;
             }
+
             let paired = {
                 let u = udid.clone();
-                tokio::task::spawn_blocking(move || {
-                    Command::new("idevicepair")
-                        .args(["-u", &u, "validate"])
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false)
-                })
-                .await
-                .unwrap_or(false)
+                tokio::task::spawn_blocking(move || is_udid_paired(&u))
+                    .await
+                    .unwrap_or(false)
             };
             if !paired {
+                if !entry.logged_waiting_unlock {
+                    info!(
+                        "Remembered iPhone {} connected but locked/unpaired — waiting for unlock to auto-sync for {}",
+                        udid, username
+                    );
+                    entry.logged_waiting_unlock = true;
+                }
                 continue;
             }
+            entry.logged_waiting_unlock = false;
+
             let user_opt = state
                 .db
                 .list_users()
                 .ok()
                 .and_then(|us| us.into_iter().find(|u| u.id == user_id));
             if let Some(user) = user_opt {
-                info!(
-                    "Remembered iPhone {} plugged in — starting auto-sync for user {}",
-                    udid, username
-                );
-                let _ = spawn_iphone_import_job(
+                if entry.retry_count > 0 {
+                    info!(
+                        "Self-healing retry {}/{} for iPhone {} (user {})",
+                        entry.retry_count, MAX_AUTO_RETRIES, udid, username
+                    );
+                } else {
+                    info!(
+                        "Remembered iPhone {} plugged in — starting auto-sync for user {}",
+                        udid, username
+                    );
+                }
+                let snap = spawn_iphone_import_job(
                     state.db.clone(),
                     state.config.clone(),
                     user,
                     udid.clone(),
                     None,
                 );
+                entry.last_job_id = Some(snap.job_id);
+                entry.next_retry_at = None;
             }
         }
-        prev_connected = now_connected;
     }
 }
 
@@ -911,6 +1155,11 @@ pub async fn iphone_start_import(
     let udid = req.udid.trim().to_string();
     if udid.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "udid required".into()));
+    }
+
+    // Prevent concurrent import jobs on the same UDID from racing on USB/AFC & staging files.
+    if let Some(existing) = get_running_job_for_udid(&udid) {
+        return Ok((StatusCode::ACCEPTED, Json(existing)));
     }
 
     let snapshot = spawn_iphone_import_job(
