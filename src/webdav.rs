@@ -45,10 +45,8 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request<Body>) ->
     let rel_path = extract_dav_rel_path(uri.path());
     let root_dir = user_dav_root(&state, &user);
     let docs = root_dir.join("Documents");
-    if !docs.exists() {
-        if let Err(e) = fs::create_dir_all(&docs).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-        }
+    if let Err(e) = ensure_docs_dir_cached(&docs).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
 
     let target = match resolve_target(&root_dir, &docs, &rel_path) {
@@ -79,6 +77,27 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request<Body>) ->
 
 pub fn user_dav_root(state: &AppState, user: &User) -> PathBuf {
     state.config.ftp_user_dir(&user.username, &user.id)
+}
+
+/// Ensures the user's `Documents` directory exists without blocking Tokio worker threads
+/// on an NFS `stat()` for every single WebDAV request.
+async fn ensure_docs_dir_cached(docs: &Path) -> Result<(), String> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static KNOWN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| Mutex::new(HashSet::new()));
+    if known.lock().map(|g| g.contains(docs)).unwrap_or(false) {
+        return Ok(());
+    }
+    if !fs::try_exists(docs).await.unwrap_or(false) {
+        fs::create_dir_all(docs)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if let Ok(mut g) = known.lock() {
+        g.insert(docs.to_path_buf());
+    }
+    Ok(())
 }
 
 /// If `target` is exactly <root>/Photos or <root>/Videos, return the DB media type.
@@ -650,7 +669,7 @@ async fn handle_put(
 ) -> Response {
     let in_docs = target.starts_with(docs);
     let started = std::time::Instant::now();
-    let existed = target.exists();
+    let existed = fs::try_exists(target).await.unwrap_or(false);
     if let Some(parent) = target.parent() {
         if let Err(e) = fs::create_dir_all(parent).await {
             return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
@@ -784,13 +803,20 @@ async fn handle_put(
 }
 
 async fn handle_mkcol(state: &AppState, user: &User, docs: &Path, target: &Path) -> Response {
-    if target.exists() {
+    if fs::try_exists(target).await.unwrap_or(false) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     match fs::create_dir(target).await {
         Ok(_) => {
             if target.starts_with(docs) {
-                drive::index_path(&state.db, &user.id, docs, target);
+                let (db, uid, d, t) = (
+                    state.db.clone(),
+                    user.id.clone(),
+                    docs.to_path_buf(),
+                    target.to_path_buf(),
+                );
+                let _ = tokio::task::spawn_blocking(move || drive::index_path(&db, &uid, &d, &t))
+                    .await;
             }
             StatusCode::CREATED.into_response()
         }
@@ -843,7 +869,7 @@ async fn handle_move_copy(
     headers: &HeaderMap,
     is_move: bool,
 ) -> Response {
-    if !src.exists() {
+    if !fs::try_exists(src).await.unwrap_or(false) {
         return StatusCode::NOT_FOUND.into_response();
     }
     // Only a MOVE can invalidate the DB row's sorted_path (a COPY leaves the original intact).
@@ -866,7 +892,7 @@ async fn handle_move_copy(
         Some(p) => p,
         None => return StatusCode::FORBIDDEN.into_response(),
     };
-    let existed = dest.exists();
+    let existed = fs::try_exists(&dest).await.unwrap_or(false);
     if let Some(parent) = dest.parent() {
         let _ = fs::create_dir_all(parent).await;
     }
