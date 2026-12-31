@@ -49,6 +49,39 @@ async fn serve_logo_512() -> Response { png_response(LOGO_512) }
 async fn serve_apple_icon() -> Response { png_response(APPLE_ICON) }
 async fn serve_favicon() -> Response { png_response(FAVICON) }
 
+pub async fn serve_root_ca() -> Response {
+    const CANDIDATES: &[&str] = &[
+        "/etc/ssl/zilog/rootca.crt",
+        "/etc/ssl/zilog/rootca.cer",
+        "/etc/ssl/zilog/rootca.pem",
+        "/etc/ssl/zilog/zilog-rootca.crt",
+        "/etc/ssl/zilog/zilog-rootca.cer",
+    ];
+    for path in CANDIDATES {
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            if !bytes.is_empty() {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/x-x509-ca-cert")
+                    .header(
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"zilog-rootca.crt\"",
+                    )
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from(bytes))
+                    .unwrap();
+            }
+        }
+    }
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(
+            "Root CA not found. Place your CA certificate at /etc/ssl/zilog/rootca.crt",
+        ))
+        .unwrap()
+}
+
 pub fn build_router(state: AppState) -> Router {
     let max_bytes = state.config.max_upload_mb * 1024 * 1024;
 
@@ -70,6 +103,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/apple-touch-icon-precomposed.png", get(serve_apple_icon))
         .route("/favicon.png", get(serve_favicon))
         .route("/favicon.ico", get(serve_favicon))
+        .route("/rootca.crt", get(serve_root_ca))
+        .route("/ca.cer", get(serve_root_ca))
         // Public health & auth
         .route("/api/health", get(health))
         .route("/api/auth/setup", post(setup_admin))
@@ -129,9 +164,18 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Albums (Web UI)
         .route("/api/web/albums", get(list_albums).post(create_album))
+        .route("/api/web/shareable-users", get(list_shareable_users))
         .route(
             "/api/web/albums/:id/assets",
             post(add_album_assets).delete(remove_album_assets),
+        )
+        .route(
+            "/api/web/albums/:id/users",
+            get(get_album_users).put(put_album_users),
+        )
+        .route(
+            "/api/web/albums/:id/users/:target_user_id",
+            delete(delete_album_user),
         )
         .route(
             "/api/web/albums/:id",
@@ -750,35 +794,136 @@ async fn upload_assets(
     Ok(Json(result))
 }
 
+/// Lightweight bounded in-memory LRU cache for JPEG thumbnails (avoids repeated NFS RPCs).
+struct ThumbCache {
+    map: std::collections::HashMap<String, (u64, axum::body::Bytes)>,
+    total_bytes: usize,
+    tick: u64,
+    max_bytes: usize,
+}
+
+impl ThumbCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<axum::body::Bytes> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if let Some(entry) = self.map.get_mut(key) {
+            entry.0 = t;
+            return Some(entry.1.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, key: String, data: axum::body::Bytes) {
+        let len = data.len();
+        if len == 0 || len > self.max_bytes / 4 {
+            return;
+        }
+        if let Some((_, old)) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        while self.total_bytes + len > self.max_bytes && !self.map.is_empty() {
+            if let Some(oldest_k) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some((_, removed)) = self.map.remove(&oldest_k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes += len;
+        self.map.insert(key, (self.tick, data));
+    }
+}
+
+fn thumb_cache() -> &'static std::sync::Mutex<ThumbCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ThumbCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ThumbCache::new(32 * 1024 * 1024)))
+}
+
+fn thumb_bytes_response(bytes: axum::body::Bytes, etag: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .header(header::VARY, "Authorization, Cookie")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
 pub async fn serve_thumb(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, (StatusCode, &'static str)> {
     let asset = state
         .db
-        .get_asset(&id, &user.id)
+        .get_asset_accessible(&id, &user.id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
         .ok_or((StatusCode::NOT_FOUND, "Asset not found"))?;
 
-    if !crate::policy::check_user_raw_path(
-        &state.config,
-        &user,
-        &asset.original_path,
-        crate::policy::Perm::Read,
-    ) {
+    if asset.user_id == user.id
+        && !crate::policy::check_user_raw_path(
+            &state.config,
+            &user,
+            &asset.original_path,
+            crate::policy::Perm::Read,
+        )
+    {
         return Err((StatusCode::FORBIDDEN, "Policy denied"));
     }
 
+    let etag = format!("\"thumb-{}\"", asset.id);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == etag)
+        .unwrap_or(false)
+    {
+        return Ok(Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+            .body(Body::empty())
+            .unwrap());
+    }
+
     if let Some(ref tp) = asset.thumb_path {
-        if !crate::policy::check_user_raw_path(
-            &state.config,
-            &user,
-            tp,
-            crate::policy::Perm::Read,
-        ) {
+        if asset.user_id == user.id
+            && !crate::policy::check_user_raw_path(
+                &state.config,
+                &user,
+                tp,
+                crate::policy::Perm::Read,
+            )
+        {
             return Err((StatusCode::FORBIDDEN, "Policy denied"));
         }
+
+        // Fast path 1: in-memory LRU cache (0 NFS / disk / S3A roundtrips).
+        if let Ok(mut cache) = thumb_cache().lock() {
+            if let Some(bytes) = cache.get(tp) {
+                return Ok(thumb_bytes_response(bytes, &etag));
+            }
+        }
+
         let is_legacy_nfs_in_s3a = state.config.is_s3a()
             && state
                 .config
@@ -787,11 +932,25 @@ pub async fn serve_thumb(
                 .filter(|p| !p.is_empty())
                 .map(|p| tp.starts_with(p))
                 .unwrap_or(false);
-        if tp.starts_with("s3a://")
+        let is_remote = tp.starts_with("s3a://")
             || tp.starts_with("s3://")
-            || is_legacy_nfs_in_s3a
-            || !std::path::Path::new(tp).exists()
-        {
+            || is_legacy_nfs_in_s3a;
+
+        // Fast path 2: direct single async read (no blocking Path::exists() stat calls!).
+        if !is_remote {
+            if let Ok(raw_bytes) = tokio::fs::read(tp).await {
+                if !raw_bytes.is_empty() {
+                    let bytes = axum::body::Bytes::from(raw_bytes);
+                    if let Ok(mut cache) = thumb_cache().lock() {
+                        cache.insert(tp.clone(), bytes.clone());
+                    }
+                    return Ok(thumb_bytes_response(bytes, &etag));
+                }
+            }
+        }
+
+        // Fallback: fetch from S3A / remote storage.
+        if is_remote || state.config.is_s3a() {
             let cfg = state.config.clone();
             let u = user.clone();
             let raw = tp.clone();
@@ -801,13 +960,12 @@ pub async fn serve_thumb(
             .await
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Thumb task failed"))?;
             match fetched {
-                Ok((bytes, _)) => {
-                    return Ok(Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/jpeg")
-                        .header(header::CACHE_CONTROL, "public, max-age=3600")
-                        .body(Body::from(bytes))
-                        .unwrap());
+                Ok((raw_bytes, _)) => {
+                    let bytes = axum::body::Bytes::from(raw_bytes);
+                    if let Ok(mut cache) = thumb_cache().lock() {
+                        cache.insert(tp.clone(), bytes.clone());
+                    }
+                    return Ok(thumb_bytes_response(bytes, &etag));
                 }
                 Err(crate::storage::StorageError::AccessDenied(_)) => {
                     return Err((StatusCode::FORBIDDEN, "Policy denied"));
@@ -817,42 +975,30 @@ pub async fn serve_thumb(
         }
     }
 
-    let path = match asset.thumb_path.as_ref().filter(|p| std::path::Path::new(p).exists()) {
-        Some(p) => p.clone(),
-        None => {
-            let _permit = state
-                .thumb_sem
-                .acquire()
-                .await
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Semaphore error"))?;
-            let db = state.db.clone();
-            let cfg = state.config.clone();
-            let a = asset.clone();
-            tokio::task::spawn_blocking(move || ensure_asset_thumbnail(&db, &cfg, &a))
-                .await
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Thumb task failed"))?
-                .ok_or((StatusCode::NOT_FOUND, "No thumbnail"))?
-        }
+    // Slow path: thumbnail missing on disk, generate on demand.
+    let path = {
+        let _permit = state
+            .thumb_sem
+            .acquire()
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Semaphore error"))?;
+        let db = state.db.clone();
+        let cfg = state.config.clone();
+        let a = asset.clone();
+        tokio::task::spawn_blocking(move || ensure_asset_thumbnail(&db, &cfg, &a))
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Thumb task failed"))?
+            .ok_or((StatusCode::NOT_FOUND, "No thumbnail"))?
     };
 
-    let thumb_buf = state
-        .runtime_config
-        .read()
-        .map(|c| c.thumb_stream_buffer_kb.clamp(4, 1024) * 1024)
-        .unwrap_or(64 * 1024);
-    let file = File::open(&path)
+    let raw_bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| (StatusCode::NOT_FOUND, "Thumbnail missing"))?;
-    let stream = ReaderStream::with_capacity(file, thumb_buf);
-    let body = Body::from_stream(stream);
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "image/jpeg")
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
-        .header(header::VARY, "Authorization, Cookie")
-        .body(body)
-        .unwrap())
+    let bytes = axum::body::Bytes::from(raw_bytes);
+    if let Ok(mut cache) = thumb_cache().lock() {
+        cache.insert(path, bytes.clone());
+    }
+    Ok(thumb_bytes_response(bytes, &etag))
 }
 
 pub async fn serve_original(
@@ -863,16 +1009,18 @@ pub async fn serve_original(
 ) -> Result<Response, (StatusCode, &'static str)> {
     let asset = state
         .db
-        .get_asset(&id, &user.id)
+        .get_asset_accessible(&id, &user.id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
         .ok_or((StatusCode::NOT_FOUND, "Asset not found"))?;
 
-    if !crate::policy::check_user_raw_path(
-        &state.config,
-        &user,
-        &asset.original_path,
-        crate::policy::Perm::Read,
-    ) {
+    if asset.user_id == user.id
+        && !crate::policy::check_user_raw_path(
+            &state.config,
+            &user,
+            &asset.original_path,
+            crate::policy::Perm::Read,
+        )
+    {
         return Err((StatusCode::FORBIDDEN, "Policy denied"));
     }
 
@@ -1032,16 +1180,18 @@ pub async fn serve_video_playback(
 ) -> Result<Response, (StatusCode, &'static str)> {
     let asset = state
         .db
-        .get_asset(&id, &user.id)
+        .get_asset_accessible(&id, &user.id)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?
         .ok_or((StatusCode::NOT_FOUND, "Asset not found"))?;
 
-    if !crate::policy::check_user_raw_path(
-        &state.config,
-        &user,
-        &asset.original_path,
-        crate::policy::Perm::Read,
-    ) {
+    if asset.user_id == user.id
+        && !crate::policy::check_user_raw_path(
+            &state.config,
+            &user,
+            &asset.original_path,
+            crate::policy::Perm::Read,
+        )
+    {
         return Err((StatusCode::FORBIDDEN, "Policy denied"));
     }
 
@@ -1419,7 +1569,154 @@ async fn list_albums(
         .db
         .list_albums(&user.id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "albums": albums })))
+    let all_users = state.db.list_users().unwrap_or_default();
+    let user_map: std::collections::HashMap<String, String> = all_users
+        .into_iter()
+        .map(|u| (u.id, u.username))
+        .collect();
+    let mut enriched = Vec::with_capacity(albums.len());
+    for al in albums {
+        let is_owner = al.user_id == user.id;
+        let owner_username = user_map
+            .get(&al.user_id)
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string());
+        let members = state.db.list_album_users(&al.id).unwrap_or_default();
+        let shared_role = if is_owner {
+            "owner".to_string()
+        } else {
+            members
+                .iter()
+                .find(|(u, _)| u.id == user.id)
+                .map(|(_, r)| r.clone())
+                .unwrap_or_else(|| "viewer".to_string())
+        };
+        let shared_users: Vec<serde_json::Value> = members
+            .into_iter()
+            .map(|(u, r)| json!({ "id": u.id, "username": u.username, "role": r }))
+            .collect();
+        enriched.push(json!({
+            "id": al.id,
+            "user_id": al.user_id,
+            "owner_username": owner_username,
+            "is_owner": is_owner,
+            "shared_role": shared_role,
+            "shared_users": shared_users,
+            "name": al.name,
+            "asset_count": al.asset_count,
+            "cover_asset_id": al.cover_asset_id,
+            "created_at": al.created_at,
+        }));
+    }
+    Ok(Json(json!({ "albums": enriched })))
+}
+
+async fn list_shareable_users(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let users = state
+        .db
+        .list_users()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let list: Vec<serde_json::Value> = users
+        .into_iter()
+        .filter(|u| u.id != user.id)
+        .map(|u| json!({ "id": u.id, "username": u.username }))
+        .collect();
+    Ok(Json(json!({ "users": list })))
+}
+
+#[derive(Deserialize)]
+struct ShareAlbumUserEntry {
+    user_id: String,
+    #[serde(default = "default_editor_role")]
+    role: String,
+}
+
+fn default_editor_role() -> String {
+    "editor".to_string()
+}
+
+#[derive(Deserialize)]
+struct PutAlbumUsersRequest {
+    #[serde(default)]
+    users: Vec<ShareAlbumUserEntry>,
+}
+
+async fn get_album_users(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(album_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let albums = state
+        .db
+        .list_albums(&user.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let al = albums
+        .into_iter()
+        .find(|a| a.id == album_id)
+        .ok_or((StatusCode::NOT_FOUND, "Album not found".into()))?;
+    let members = state
+        .db
+        .list_album_users(&album_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let list: Vec<serde_json::Value> = members
+        .into_iter()
+        .map(|(u, r)| json!({ "id": u.id, "username": u.username, "role": r }))
+        .collect();
+    Ok(Json(json!({
+        "album_id": album_id,
+        "owner_id": al.user_id,
+        "is_owner": al.user_id == user.id,
+        "users": list,
+    })))
+}
+
+async fn put_album_users(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(album_id): Path<String>,
+    Json(req): Json<PutAlbumUsersRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let pairs: Vec<(String, String)> = req
+        .users
+        .into_iter()
+        .map(|e| (e.user_id, e.role))
+        .collect();
+    let ok = state
+        .db
+        .add_album_users(&album_id, &user.id, &pairs)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !ok {
+        return Err((StatusCode::FORBIDDEN, "Only the album owner can share this album".into()));
+    }
+    let members = state
+        .db
+        .list_album_users(&album_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let list: Vec<serde_json::Value> = members
+        .into_iter()
+        .map(|(u, r)| json!({ "id": u.id, "username": u.username, "role": r }))
+        .collect();
+    Ok(Json(json!({ "ok": true, "users": list })))
+}
+
+async fn delete_album_user(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path((album_id, target_user_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let target = if target_user_id == "me" {
+        user.id.as_str()
+    } else {
+        target_user_id.as_str()
+    };
+    let ok = state
+        .db
+        .remove_album_user(&album_id, &user.id, target)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "removed": ok })))
 }
 
 async fn create_album(

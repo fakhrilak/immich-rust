@@ -67,22 +67,22 @@ sudo systemctl enable --now immich-rs
 - Integration test: `tests/test_09_rbac_and_storage_ui.sh` (registered in `tests/run_all.sh`).
 
 ## Backup, Clean Reinstall & Restore Script (`scripts/reinstall_clean.sh`)
-Script ini membuat backup SQLite yang WAL-safe (`sqlite3.backup()` + `PRAGMA integrity_check`) dan **tidak pernah menghapus media di `/mnt/zilog-fs`**.
+This script creates a WAL-safe SQLite backup (`sqlite3.backup()` + `PRAGMA integrity_check`) and **never deletes media in `/mnt/zilog-fs`**.
 
 ```bash
-# 1. Backup DB & config saja
+# 1. Backup DB & config only
 /root/immich-rust/scripts/reinstall_clean.sh backup
 
-# 2. Reinstall bersih (auto-backup dulu, lalu generate DB kosong baru + seed RBAC)
-#    a) Tetap pakai config.conf (TLS & port 443 tetap aktif)
+# 2. Clean reinstall (auto-backup first, then generate a fresh empty DB + seed RBAC)
+#    a) Keep config.conf (TLS & port 443 remain active)
 /root/immich-rust/scripts/reinstall_clean.sh reinstall --with-config
 
-#    b) Tanpa config.conf (tes murni first-start di port 2283 & config lewat UI)
+#    b) Without config.conf (pure first-start test on port 2283 & configure via UI)
 /root/immich-rust/scripts/reinstall_clean.sh reinstall --without-config
 
-# 3. Restore data sebelumnya (otomatis membaca backup terakhir di /var/lib/immich-rs/backups/latest.txt)
+# 3. Restore previous data (automatically reads latest backup from /var/lib/immich-rs/backups/latest.txt)
 /root/immich-rust/scripts/reinstall_clean.sh restore
 
-#    Atau tentukan folder backup spesifik:
+#    Or specify a specific backup folder:
 /root/immich-rust/scripts/reinstall_clean.sh restore /var/lib/immich-rs/backups/backup-YYYYMMDD-HHMMSS
 ```

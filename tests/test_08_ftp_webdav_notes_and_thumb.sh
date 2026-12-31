@@ -162,7 +162,7 @@ id: tc-note-001
 title: Test Zilog Note
 updatedAt: 2026-12-25T03:00:00Z
 ---
-Isi catatan pengujian sync ulang.
+Test note body for re-sync check.
 MD
 
 C="$(curl -s -o /dev/null -w '%{http_code}' -u "admin:AdminPass123!" -X PUT --data-binary @"$TMP/note.md" "$BASE/dav/.zilog-notes/On-My-Mac/test-note.md")"
@@ -180,7 +180,7 @@ note = [n for n in d["notes"] if n["id"] == "tc-note-001"][0]
 assert note["content_html"] == "", f"expected empty content_html in list endpoint, got {len(note['content_html'])} chars"
 PY
 NOTE_DETAIL="$(curl -sf -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/blog/note?path=.zilog-notes/On-My-Mac/test-note.md")"
-echo "$NOTE_DETAIL" | grep -q "Isi catatan pengujian sync ulang" || { echo "FAIL: /api/blog/note missing body: $NOTE_DETAIL"; exit 1; }
+echo "$NOTE_DETAIL" | grep -q "Test note body for re-sync check" || { echo "FAIL: /api/blog/note missing body: $NOTE_DETAIL"; exit 1; }
 
 # Update the note via WebDAV PUT and verify note_index detects & maps the updated metadata immediately
 cat > "$TMP/note_v2.md" <<'MD'
@@ -189,7 +189,7 @@ id: tc-note-001
 title: Test Zilog Note Updated
 updated_at: 2026-12-25T06:20:00Z
 ---
-Isi catatan versi 2 setelah diupdate.
+Updated note body version 2.
 MD
 C="$(curl -s -o /dev/null -w '%{http_code}' -u "admin:AdminPass123!" -X PUT --data-binary @"$TMP/note_v2.md" "$BASE/dav/.zilog-notes/On-My-Mac/test-note.md")"
 [[ "$C" == "201" || "$C" == "204" ]] || { echo "FAIL: expected 201/204 updating note via WebDAV PUT, got $C"; exit 1; }

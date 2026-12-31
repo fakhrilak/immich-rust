@@ -630,11 +630,12 @@ impl Database {
             sql.push_str("JOIN album_assets aa ON aa.asset_id = a.id ");
             conditions.push("aa.album_id = ?".to_string());
             param_values.push(aid.to_string().into());
-            // Allow reading assets in an album owned by OR shared with this user.
+            // Allow reading any asset in an album owned by OR shared with this user.
             conditions.push(
-                "(a.user_id = ? OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = aa.album_id AND au.user_id = ?))"
+                "(a.user_id = ? OR EXISTS (SELECT 1 FROM albums al WHERE al.id = aa.album_id AND al.user_id = ?) OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = aa.album_id AND au.user_id = ?))"
                     .to_string(),
             );
+            param_values.push(user_id.to_string().into());
             param_values.push(user_id.to_string().into());
             param_values.push(user_id.to_string().into());
         } else {
@@ -691,6 +692,37 @@ impl Database {
                         camera_make, camera_model, latitude, longitude, is_favorite,
                         source, device_asset_id, device_id, created_at, sorted_path
                  FROM assets WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+                Self::row_to_asset,
+            )
+            .optional()?;
+        Ok(asset)
+    }
+
+    /// Returns an asset if it belongs to `user_id` OR is part of an album owned by
+    /// or shared with `user_id` (via `album_users`).
+    pub fn get_asset_accessible(&self, id: &str, user_id: &str) -> Result<Option<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let asset = conn
+            .query_row(
+                "SELECT a.id, a.user_id, a.original_path, a.thumb_path, a.filename, a.mime_type,
+                        a.media_type, a.file_size, a.sha256, a.sha1_b64, a.width, a.height, a.taken_at,
+                        a.camera_make, a.camera_model, a.latitude, a.longitude, a.is_favorite,
+                        a.source, a.device_asset_id, a.device_id, a.created_at, a.sorted_path
+                 FROM assets a
+                 WHERE a.id = ?1
+                   AND (
+                     a.user_id = ?2
+                     OR EXISTS (
+                       SELECT 1 FROM album_assets aa
+                       JOIN albums al ON al.id = aa.album_id
+                       WHERE aa.asset_id = a.id
+                         AND (
+                           al.user_id = ?2
+                           OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = al.id AND au.user_id = ?2)
+                         )
+                     )
+                   )",
                 params![id, user_id],
                 Self::row_to_asset,
             )
@@ -1180,6 +1212,32 @@ impl Database {
         Ok(out)
     }
 
+    /// Lists assets owned by other users that appear in albums owned by or shared with `user_id`.
+    pub fn list_shared_album_assets(&self, user_id: &str) -> Result<Vec<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT a.id, a.user_id, a.original_path, a.thumb_path, a.filename, a.mime_type,
+                    a.media_type, a.file_size, a.sha256, a.sha1_b64, a.width, a.height, a.taken_at,
+                    a.camera_make, a.camera_model, a.latitude, a.longitude, a.is_favorite,
+                    a.source, a.device_asset_id, a.device_id, a.created_at, a.sorted_path
+             FROM assets a
+             JOIN album_assets aa ON aa.asset_id = a.id
+             JOIN albums al ON al.id = aa.album_id
+             WHERE a.user_id != ?1
+               AND (
+                 al.user_id = ?1
+                 OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = al.id AND au.user_id = ?1)
+               )
+             ORDER BY a.taken_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id], Self::row_to_asset)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn list_album_users(&self, album_id: &str) -> Result<Vec<(User, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1315,6 +1373,39 @@ impl Database {
         Ok(stats)
     }
 
+    /// Per-user breakdown: (user_id, username, photos, videos, photo_bytes, video_bytes, total_bytes).
+    pub fn list_user_usage_stats(&self) -> Result<Vec<(String, String, i64, i64, i64, i64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT u.id, u.username,
+                    COALESCE(SUM(CASE WHEN a.media_type = 'image' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN a.media_type = 'video' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN a.media_type = 'image' THEN a.file_size ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN a.media_type = 'video' THEN a.file_size ELSE 0 END), 0),
+                    COALESCE(SUM(a.file_size), 0)
+             FROM users u
+             LEFT JOIN assets a ON a.user_id = u.id
+             GROUP BY u.id, u.username
+             ORDER BY COALESCE(SUM(a.file_size), 0) DESC, u.username ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn create_album(&self, id: &str, user_id: &str, name: &str) -> Result<Album> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
@@ -1364,26 +1455,81 @@ impl Database {
     }
 
     pub fn add_assets_to_album(&self, album_id: &str, user_id: &str, asset_ids: &[String]) -> Result<usize> {
+        let res = self.add_assets_to_album_detailed(album_id, user_id, asset_ids)?;
+        Ok(res.iter().filter(|(_, s)| *s == "ok").count())
+    }
+
+    /// Official Immich-compatible bulk add: returns per-asset status
+    /// ("ok" | "duplicate" | "not_found" | "no_permission").
+    pub fn add_assets_to_album_detailed(
+        &self,
+        album_id: &str,
+        user_id: &str,
+        asset_ids: &[String],
+    ) -> Result<Vec<(String, &'static str)>> {
         let conn = self.conn.lock().unwrap();
-        let owns: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM albums WHERE id = ?1 AND user_id = ?2",
+        let can_edit: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM albums WHERE id = ?1 AND (
+                user_id = ?2
+                OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = albums.id AND au.user_id = ?2 AND au.role = 'editor')
+             )",
             params![album_id, user_id],
             |r| r.get(0),
         )?;
-        if owns == 0 {
-            return Ok(0);
+        if can_edit == 0 {
+            return Ok(asset_ids
+                .iter()
+                .map(|aid| (aid.clone(), "no_permission"))
+                .collect());
         }
         let now = Utc::now().to_rfc3339();
-        let mut added = 0;
+        let mut results = Vec::with_capacity(asset_ids.len());
         for aid in asset_ids {
-            let res = conn.execute(
-                "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at)
-                 SELECT ?1, id, ?3 FROM assets WHERE id = ?2 AND user_id = ?4",
-                params![album_id, aid, now, user_id],
+            let accessible: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM assets a WHERE a.id = ?1 AND (
+                    a.user_id = ?2
+                    OR EXISTS (
+                        SELECT 1 FROM album_assets aa
+                        JOIN albums al ON al.id = aa.album_id
+                        WHERE aa.asset_id = a.id
+                          AND (al.user_id = ?2 OR EXISTS (SELECT 1 FROM album_users au WHERE au.album_id = al.id AND au.user_id = ?2))
+                    )
+                )",
+                params![aid, user_id],
+                |r| r.get(0),
             )?;
-            added += res;
+            if accessible == 0 {
+                results.push((aid.clone(), "not_found"));
+                continue;
+            }
+            let already: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM album_assets WHERE album_id = ?1 AND asset_id = ?2",
+                params![album_id, aid],
+                |r| r.get(0),
+            )?;
+            if already > 0 {
+                results.push((aid.clone(), "duplicate"));
+                continue;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at) VALUES (?1, ?2, ?3)",
+                params![album_id, aid, now],
+            )?;
+            results.push((aid.clone(), "ok"));
         }
-        Ok(added)
+        Ok(results)
+    }
+
+    pub fn album_updated_at(&self, album_id: &str, fallback: &str) -> String {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT MAX(added_at) FROM album_assets WHERE album_id = ?1",
+            params![album_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| fallback.to_string())
     }
 
     pub fn delete_album(&self, album_id: &str, user_id: &str) -> Result<bool> {
@@ -1411,20 +1557,39 @@ impl Database {
 
     pub fn remove_assets_from_album(&self, album_id: &str, user_id: &str, asset_ids: &[String]) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let owns: i64 = conn.query_row(
+        let is_owner: i64 = conn.query_row(
             "SELECT COUNT(*) FROM albums WHERE id = ?1 AND user_id = ?2",
             params![album_id, user_id],
             |r| r.get(0),
         )?;
-        if owns == 0 {
+        let is_editor: i64 = if is_owner == 0 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM album_users WHERE album_id = ?1 AND user_id = ?2 AND role = 'editor'",
+                params![album_id, user_id],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
+        if is_owner == 0 && is_editor == 0 {
             return Ok(0);
         }
         let mut removed = 0;
         for aid in asset_ids {
-            removed += conn.execute(
-                "DELETE FROM album_assets WHERE album_id = ?1 AND asset_id = ?2",
-                params![album_id, aid],
-            )?;
+            if is_owner > 0 {
+                removed += conn.execute(
+                    "DELETE FROM album_assets WHERE album_id = ?1 AND asset_id = ?2",
+                    params![album_id, aid],
+                )?;
+            } else {
+                // Shared editors can remove their own assets from the shared album.
+                removed += conn.execute(
+                    "DELETE FROM album_assets
+                     WHERE album_id = ?1 AND asset_id = ?2
+                       AND EXISTS (SELECT 1 FROM assets a WHERE a.id = ?2 AND a.user_id = ?3)",
+                    params![album_id, aid, user_id],
+                )?;
+            }
         }
         Ok(removed)
     }

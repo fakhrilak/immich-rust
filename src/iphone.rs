@@ -64,6 +64,13 @@ fn jobs_store() -> &'static Mutex<HashMap<String, JobEntry>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn recent_jobs_snapshot() -> Vec<ImportJobSnapshot> {
+    jobs_store()
+        .lock()
+        .map(|g| g.values().map(|e| e.snapshot.clone()).collect())
+        .unwrap_or_default()
+}
+
 fn update_job<F: FnOnce(&mut ImportJobSnapshot)>(job_id: &str, f: F) {
     if let Ok(mut guard) = jobs_store().lock() {
         if let Some(entry) = guard.get_mut(job_id) {
@@ -488,10 +495,10 @@ pub fn import_from_dir(
                 let disconnected = is_real_usb && !is_udid_connected(udid);
                 if is_real_usb && (disconnected || consecutive_io_errors >= 3) {
                     let msg = if disconnected {
-                        "Koneksi iPhone terputus saat proses sync".to_string()
+                        "iPhone connection lost during sync".to_string()
                     } else {
                         format!(
-                            "Koneksi USB/AFC bermasalah ({}x berturut-turut: {}) — akan otomatis retry",
+                            "USB/AFC connection error ({} consecutive failures: {}) — will retry automatically",
                             consecutive_io_errors, e
                         )
                     };
@@ -1056,7 +1063,7 @@ pub async fn iphone_remember(
         if owner_id != user.id && user.role != "admin" {
             return Err((
                 StatusCode::CONFLICT,
-                format!("iPhone sudah diingat oleh user '{}'", owner_name),
+                format!("iPhone is already remembered by user '{}'", owner_name),
             ));
         }
     }

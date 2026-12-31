@@ -232,7 +232,10 @@ function switchView(view, pushUrl = true) {
 
   if (["timeline", "favorites", "videos"].includes(view)) {
     loadAssets();
-  } else if (view === "sync") {
+  } else {
+    stopAllVideoPreviews();
+  }
+  if (view === "sync") {
     loadStats();
     $("sync-user-label").textContent = state.user?.username || "-";
     loadIphoneStatus();
@@ -317,7 +320,28 @@ async function loadAssets() {
 
   $("album-banner").classList.toggle("hidden", !state.activeAlbum);
   if (state.activeAlbum) {
-    $("album-banner-title").textContent = state.activeAlbum.name;
+    const al = state.activeAlbum;
+    $("album-banner-title").textContent = al.name;
+    const badge = $("album-banner-badge");
+    if (badge) {
+      if (!al.is_owner) {
+        badge.textContent = `Shared by ${al.owner_username} (${al.shared_role || "viewer"})`;
+        badge.classList.remove("hidden");
+      } else if ((al.shared_users || []).length > 0) {
+        badge.textContent = `Shared with ${al.shared_users.length}`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+    const canAdd = al.is_owner || al.shared_role === "editor";
+    $("album-add-photos-btn")?.classList.toggle("hidden", !canAdd);
+    const shareBtn = $("album-share-btn");
+    const shareLbl = $("album-share-btn-label");
+    if (shareBtn) {
+      if (shareLbl) shareLbl.textContent = al.is_owner ? "Share" : "Members";
+      shareBtn.classList.remove("hidden");
+    }
   }
 
   try {
@@ -329,7 +353,94 @@ async function loadAssets() {
   }
 }
 
+// ============================================================================
+// Scroll-triggered Muted Video Auto-Play Preview in Timeline / Videos Grid
+// ============================================================================
+const activePreviewVideos = new Map(); // cardEl -> { video, assetId }
+const pendingPreviewTimers = new Map(); // cardEl -> timerId
+const MAX_CONCURRENT_VIDEO_PREVIEWS = 2;
+
+function stopVideoPreview(card) {
+  const tid = pendingPreviewTimers.get(card);
+  if (tid) {
+    clearTimeout(tid);
+    pendingPreviewTimers.delete(card);
+  }
+  const entry = activePreviewVideos.get(card);
+  if (entry) {
+    activePreviewVideos.delete(card);
+    try {
+      entry.video.pause();
+      entry.video.removeAttribute("src");
+      entry.video.load();
+      entry.video.remove();
+    } catch {}
+  }
+}
+
+function stopAllVideoPreviews() {
+  for (const tid of pendingPreviewTimers.values()) clearTimeout(tid);
+  pendingPreviewTimers.clear();
+  for (const card of Array.from(activePreviewVideos.keys())) {
+    stopVideoPreview(card);
+  }
+}
+
+function startVideoPreview(card) {
+  if (state.lightboxIdx >= 0) return;
+  if (activePreviewVideos.has(card)) return;
+  const assetId = card.dataset.videoId;
+  if (!assetId) return;
+
+  // Cap concurrent playing previews to keep memory & bandwidth light
+  while (activePreviewVideos.size >= MAX_CONCURRENT_VIDEO_PREVIEWS) {
+    const oldestCard = activePreviewVideos.keys().next().value;
+    if (!oldestCard) break;
+    stopVideoPreview(oldestCard);
+  }
+
+  const v = document.createElement("video");
+  v.className = "thumb-video-preview";
+  v.muted = true;
+  v.defaultMuted = true;
+  v.loop = true;
+  v.playsInline = true;
+  v.preload = "metadata";
+  v.poster = `/api/assets/${assetId}/thumb`;
+  v.src = `/api/assets/${assetId}/video/playback`;
+  v.addEventListener("playing", () => v.classList.add("playing"), { once: true });
+  v.addEventListener("error", () => stopVideoPreview(card), { once: true });
+  card.appendChild(v);
+  activePreviewVideos.set(card, { video: v, assetId });
+  v.play().catch(() => stopVideoPreview(card));
+}
+
+const videoAutoplayObserver =
+  typeof IntersectionObserver !== "undefined"
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            const card = entry.target;
+            if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+              if (!pendingPreviewTimers.has(card) && !activePreviewVideos.has(card)) {
+                const tid = setTimeout(() => {
+                  pendingPreviewTimers.delete(card);
+                  startVideoPreview(card);
+                }, 260);
+                pendingPreviewTimers.set(card, tid);
+              }
+            } else {
+              stopVideoPreview(card);
+            }
+          }
+        },
+        { threshold: [0, 0.6] }
+      )
+    : null;
+
 function renderTimeline() {
+  stopAllVideoPreviews();
+  if (videoAutoplayObserver) videoAutoplayObserver.disconnect();
   const container = $("timeline-container");
   container.innerHTML = "";
   $("empty-state").classList.toggle("hidden", state.assets.length > 0);
@@ -397,10 +508,13 @@ function renderTimeline() {
       card.appendChild(overlay);
 
       if (asset.media_type === "video") {
+        card.classList.add("is-video-card");
+        card.dataset.videoId = asset.id;
         const b = document.createElement("span");
         b.className = "badge-video";
         b.innerHTML = `<span>${formatDuration(asset.duration_ms)}</span><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polygon points="10 8.5 16 12 10 15.5 10 8.5" fill="currentColor" stroke="none"/></svg>`;
         card.appendChild(b);
+        if (videoAutoplayObserver) videoAutoplayObserver.observe(card);
       }
 
       const favBtn = document.createElement("button");
@@ -578,12 +692,29 @@ function renderAlbums() {
       ? `<img src="/api/assets/${al.cover_asset_id}/thumb" loading="lazy" alt="${escapeHtml(al.name)}" />`
       : `<div class="album-empty-cover"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></div>`;
     const countLabel = al.asset_count === 1 ? "1 item" : `${al.asset_count} items`;
+    const sharedUsers = al.shared_users || [];
+    const isOwner = al.is_owner !== false;
+    const sharedBadgeHtml = !isOwner
+      ? `<span class="album-shared-badge">Shared by ${escapeHtml(al.owner_username || "user")}</span>`
+      : sharedUsers.length > 0
+      ? `<span class="album-shared-badge">Shared · ${sharedUsers.length}</span>`
+      : "";
+    const shareFabHtml = isOwner
+      ? `<button class="album-share-fab" type="button" data-share="${al.id}" title="Share album" aria-label="Share album">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+        </button>`
+      : "";
+    const delFabHtml = isOwner
+      ? `<button class="album-del-fab" type="button" data-del="${al.id}" title="Delete album" aria-label="Delete album">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+        </button>`
+      : "";
     card.innerHTML = `
       <div class="album-cover-wrap">
         ${cover}
-        <button class="album-del-fab" type="button" data-del="${al.id}" title="Delete album" aria-label="Delete album">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
-        </button>
+        ${sharedBadgeHtml}
+        ${shareFabHtml}
+        ${delFabHtml}
         <div class="album-cover-grad"></div>
         <div class="album-cover-meta">
           <strong class="album-name">${escapeHtml(al.name)}</strong>
@@ -592,14 +723,24 @@ function renderAlbums() {
       </div>
     `;
     card.addEventListener("click", (e) => {
-      if (e.target.closest("[data-del]")) return;
+      if (e.target.closest("[data-del]") || e.target.closest("[data-share]")) return;
       state.activeAlbum = al;
       switchView("timeline", true);
     });
-    card.querySelector("[data-del]").addEventListener("click", (e) => {
-      e.stopPropagation();
-      openDeleteAlbumModal(al);
-    });
+    const delBtn = card.querySelector("[data-del]");
+    if (delBtn) {
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openDeleteAlbumModal(al);
+      });
+    }
+    const shareBtn = card.querySelector("[data-share]");
+    if (shareBtn) {
+      shareBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openShareAlbumModal(al);
+      });
+    }
     grid.appendChild(card);
   }
 }
@@ -608,28 +749,301 @@ function renderAlbumPicker() {
   const sel = $("lb-album-select");
   sel.innerHTML = `<option value="">+ Album</option>`;
   for (const al of state.albums) {
+    const canAdd = al.is_owner !== false || al.shared_role === "editor";
+    if (!canAdd) continue;
     const opt = document.createElement("option");
     opt.value = al.id;
-    opt.textContent = al.name;
+    opt.textContent = al.is_owner === false ? `${al.name} (Shared)` : al.name;
     sel.appendChild(opt);
   }
 }
+
+// ============================================================================
+// Share Album Bottom-Sheet & Add Photos Picker
+// ============================================================================
+let activeShareAlbum = null;
+let selectedShareRole = "editor";
+let cachedShareableUsers = [];
+
+function avatarGradient(name) {
+  const palettes = [
+    "linear-gradient(135deg, #6366f1, #8b5cf6)",
+    "linear-gradient(135deg, #ec4899, #f43f5e)",
+    "linear-gradient(135deg, #0ea5e9, #6366f1)",
+    "linear-gradient(135deg, #10b981, #06b6d4)",
+    "linear-gradient(135deg, #f59e0b, #ef4444)",
+  ];
+  let h = 0;
+  for (let i = 0; i < (name || "").length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return palettes[h % palettes.length];
+}
+
+function updateShareRoleUI() {
+  document.querySelectorAll("[data-share-role]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.shareRole === selectedShareRole);
+  });
+  const hint = $("album-share-role-hint");
+  if (hint) {
+    hint.textContent =
+      selectedShareRole === "editor"
+        ? "Editors can view and add their own photos to this album."
+        : "Viewers can browse photos & videos, but cannot add new ones.";
+  }
+}
+
+document.querySelectorAll("[data-share-role]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    selectedShareRole = btn.dataset.shareRole || "editor";
+    updateShareRoleUI();
+  });
+});
+
+function renderShareUserChips(currentMembers) {
+  const box = $("album-share-user-chips");
+  if (!box) return;
+  const memberIds = new Set((currentMembers || []).map((m) => m.id));
+  if (cachedShareableUsers.length === 0) {
+    box.innerHTML = `<div class="muted" style="font-size:0.8rem;padding:6px 2px;">No other users available to invite.</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const u of cachedShareableUsers) {
+    const isShared = memberIds.has(u.id);
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `share-user-chip${isShared ? " is-shared" : ""}`;
+    chip.title = isShared ? `${u.username} (tap to update role to ${selectedShareRole})` : `Share with ${u.username} as ${selectedShareRole}`;
+    const initial = (u.username || "?").slice(0, 1);
+    chip.innerHTML = `
+      <span class="share-chip-avatar" style="background:${avatarGradient(u.username)}">
+        ${escapeHtml(initial)}
+        <span class="share-chip-plus">${isShared ? "✓" : "+"}</span>
+      </span>
+      <span class="share-chip-name">${escapeHtml(u.username)}</span>
+    `;
+    chip.addEventListener("click", async () => {
+      if (!activeShareAlbum) return;
+      try {
+        await api(`/api/web/albums/${activeShareAlbum.id}/users`, {
+          method: "PUT",
+          body: JSON.stringify({ users: [{ user_id: u.id, role: selectedShareRole }] }),
+        });
+        showToast(isShared ? `Updated ${u.username} to ${selectedShareRole}` : `Shared with ${u.username}`);
+        await loadAlbums();
+        if (state.activeAlbum && state.activeAlbum.id === activeShareAlbum.id) {
+          state.activeAlbum = state.albums.find((x) => x.id === activeShareAlbum.id) || state.activeAlbum;
+          loadAssets();
+        }
+        await refreshShareAlbumMembers();
+      } catch (err) {
+        showToast("Failed to share album: " + err.message);
+      }
+    });
+    box.appendChild(chip);
+  }
+}
+
+async function openShareAlbumModal(al) {
+  activeShareAlbum = al;
+  selectedShareRole = "editor";
+  updateShareRoleUI();
+  const modal = $("album-share-modal");
+  if (!modal) return;
+  $("album-share-target-name").textContent = al.name;
+  const isOwner = al.is_owner !== false;
+  $("album-share-add-row")?.classList.toggle("hidden", !isOwner);
+  modal.classList.remove("hidden");
+
+  if (isOwner) {
+    try {
+      const data = await api("/api/web/shareable-users");
+      cachedShareableUsers = data.users || [];
+    } catch (err) {
+      cachedShareableUsers = [];
+      showToast("Failed to load users: " + err.message);
+    }
+  }
+  await refreshShareAlbumMembers();
+}
+
+function closeShareAlbumModal() {
+  activeShareAlbum = null;
+  $("album-share-modal")?.classList.add("hidden");
+}
+
+async function refreshShareAlbumMembers() {
+  if (!activeShareAlbum) return;
+  const listEl = $("album-share-members");
+  listEl.innerHTML = `<div class="muted" style="font-size:0.82rem;padding:8px 2px;">Loading members...</div>`;
+  try {
+    const data = await api(`/api/web/albums/${activeShareAlbum.id}/users`);
+    const members = data.users || [];
+    if (data.is_owner) renderShareUserChips(members);
+    if (members.length === 0) {
+      listEl.innerHTML = `<div class="muted" style="font-size:0.82rem;padding:10px 4px;">Only you have access. Tap a user above to share.</div>`;
+      return;
+    }
+    listEl.innerHTML = "";
+    for (const m of members) {
+      const row = document.createElement("div");
+      row.className = "album-member-row";
+      const canRemove = data.is_owner || m.id === state.user?.id;
+      const initial = (m.username || "?").slice(0, 1);
+      const roleCls = m.role === "viewer" ? "viewer" : "editor";
+      row.innerHTML = `
+        <div class="member-left">
+          <span class="member-avatar" style="background:${avatarGradient(m.username)}">${escapeHtml(initial)}</span>
+          <div class="member-meta">
+            <span class="member-name">${escapeHtml(m.username)}</span>
+            <span class="member-role-tag ${roleCls}">${escapeHtml(m.role)}</span>
+          </div>
+        </div>
+        ${canRemove ? `<button type="button" class="member-rm-btn" data-remove-member="${m.id}">${data.is_owner ? "Remove" : "Leave"}</button>` : ""}
+      `;
+      const rmBtn = row.querySelector("[data-remove-member]");
+      if (rmBtn) {
+        rmBtn.addEventListener("click", async () => {
+          try {
+            await api(`/api/web/albums/${activeShareAlbum.id}/users/${m.id}`, { method: "DELETE" });
+            showToast(data.is_owner ? `Removed ${m.username}` : "Left shared album");
+            await loadAlbums();
+            if (!data.is_owner) {
+              closeShareAlbumModal();
+              state.activeAlbum = null;
+              switchView("albums");
+            } else {
+              if (state.activeAlbum && state.activeAlbum.id === activeShareAlbum.id) {
+                state.activeAlbum = state.albums.find((x) => x.id === activeShareAlbum.id) || state.activeAlbum;
+              }
+              await refreshShareAlbumMembers();
+            }
+          } catch (err) {
+            showToast("Failed to remove member: " + err.message);
+          }
+        });
+      }
+      listEl.appendChild(row);
+    }
+  } catch (err) {
+    listEl.innerHTML = `<div style="color:#ff6b78;font-size:0.82rem;">Failed to load members: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+$("album-share-close")?.addEventListener("click", closeShareAlbumModal);
+$("album-share-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("album-share-modal")) closeShareAlbumModal();
+});
+$("album-share-btn")?.addEventListener("click", () => {
+  if (state.activeAlbum) openShareAlbumModal(state.activeAlbum);
+});
+
+// Add Photos to Album Picker Modal
+const pickerSelectedIds = new Set();
+
+function updateAlbumPickerCount() {
+  const n = pickerSelectedIds.size;
+  const cnt = $("album-picker-count");
+  const btn = $("album-picker-submit");
+  if (cnt) cnt.textContent = n === 1 ? "1 item selected" : `${n} items selected`;
+  if (btn) {
+    btn.disabled = n === 0;
+    btn.textContent = n > 0 ? `Add ${n} ${n === 1 ? "Item" : "Items"}` : "Add Selected";
+  }
+}
+
+async function openAlbumPhotoPicker(al) {
+  const modal = $("album-picker-modal");
+  const grid = $("album-picker-grid");
+  if (!modal || !grid) return;
+  pickerSelectedIds.clear();
+  updateAlbumPickerCount();
+  $("album-picker-name").textContent = al.name;
+  grid.innerHTML = `<div class="muted" style="grid-column:1/-1;padding:24px;text-align:center;">Loading your library...</div>`;
+  modal.classList.remove("hidden");
+
+  try {
+    const data = await api("/api/web/assets?limit=200");
+    const myAssets = data.assets || [];
+    const existingIds = new Set((state.assets || []).map((a) => a.id));
+    const candidates = myAssets.filter((a) => !existingIds.has(a.id));
+    if (candidates.length === 0) {
+      grid.innerHTML = `<div class="muted" style="grid-column:1/-1;padding:24px;text-align:center;">All your recent photos are already in this album.</div>`;
+      return;
+    }
+    grid.innerHTML = "";
+    for (const asset of candidates) {
+      const item = document.createElement("div");
+      item.className = "album-picker-item";
+      item.innerHTML = `
+        <img src="/api/assets/${asset.id}/thumb" loading="lazy" alt="${escapeHtml(asset.filename)}" />
+        <span class="album-picker-check"></span>
+      `;
+      item.addEventListener("click", () => {
+        if (pickerSelectedIds.has(asset.id)) {
+          pickerSelectedIds.delete(asset.id);
+          item.classList.remove("selected");
+          item.querySelector(".album-picker-check").textContent = "";
+        } else {
+          pickerSelectedIds.add(asset.id);
+          item.classList.add("selected");
+          item.querySelector(".album-picker-check").textContent = "✓";
+        }
+        updateAlbumPickerCount();
+      });
+      grid.appendChild(item);
+    }
+  } catch (err) {
+    grid.innerHTML = `<div style="grid-column:1/-1;color:#ff6b78;padding:16px;">Failed to load photos: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function closeAlbumPhotoPicker() {
+  pickerSelectedIds.clear();
+  $("album-picker-modal")?.classList.add("hidden");
+}
+
+$("album-add-photos-btn")?.addEventListener("click", () => {
+  if (state.activeAlbum) openAlbumPhotoPicker(state.activeAlbum);
+});
+$("album-picker-close")?.addEventListener("click", closeAlbumPhotoPicker);
+$("album-picker-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("album-picker-modal")) closeAlbumPhotoPicker();
+});
+$("album-picker-submit")?.addEventListener("click", async () => {
+  if (!state.activeAlbum || pickerSelectedIds.size === 0) return;
+  const ids = Array.from(pickerSelectedIds);
+  const btn = $("album-picker-submit");
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/web/albums/${state.activeAlbum.id}/assets`, {
+      method: "POST",
+      body: JSON.stringify({ asset_ids: ids }),
+    });
+    showToast(`Added ${res.added || ids.length} item(s) to album`);
+    closeAlbumPhotoPicker();
+    await loadAlbums();
+    await loadAssets();
+  } catch (err) {
+    showToast("Failed to add photos: " + err.message);
+    btn.disabled = false;
+  }
+});
 
 async function createAlbumFromUi() {
   const input = $("new-album-name");
   const name = input.value.trim();
   if (!name) {
-    showToast("Masukkan nama album dulu");
+    showToast("Please enter an album name first");
     input.focus();
     return;
   }
   try {
     await api("/api/web/albums", { method: "POST", body: JSON.stringify({ name }) });
     input.value = "";
-    showToast(`Album "${name}" berhasil dibuat`);
+    showToast(`Album "${name}" created`);
     await loadAlbums();
   } catch (err) {
-    showToast("Gagal membuat album: " + err.message);
+    showToast("Failed to create album: " + err.message);
   }
 }
 
@@ -685,6 +1099,7 @@ function openLightbox(idx, slideDir) {
   const a = state.assets[idx];
   if (!a) return;
 
+  stopAllVideoPreviews();
   $("lightbox").classList.remove("hidden");
   $("lb-title").textContent = a.filename;
   $("lb-date").textContent = new Date(a.taken_at).toLocaleString(undefined, {
@@ -1146,7 +1561,7 @@ function renderSyncView() {
     badge.className = `sync-badge ${item.status}`;
     if (item.status === "synced") badge.textContent = "Synced ✓";
     else if (item.status === "uploading") badge.textContent = `${item.progress}%`;
-    else if (item.status === "error") badge.textContent = "Gagal";
+    else if (item.status === "error") badge.textContent = "Failed";
     else badge.textContent = "Unsynced";
     row.appendChild(badge);
 
@@ -1205,7 +1620,7 @@ $("sync-file-input").addEventListener("change", async (e) => {
     batch.push({ id, file: f, sha1, thumbUrl });
   }
 
-  progLabel.textContent = "Mencocokkan dengan server...";
+  progLabel.textContent = "Checking against server...";
   try {
     const check = await api("/api/assets/bulk-upload-check", {
       method: "POST",
@@ -1241,7 +1656,7 @@ $("sync-file-input").addEventListener("change", async (e) => {
     }
     showToast(`Scan complete: ${addedUnsynced} unsynced, ${addedSynced} already synced`);
   } catch (err) {
-    showToast("Gagal cek server: " + err.message);
+    showToast("Failed to check server: " + err.message);
   } finally {
     progBox.classList.add("hidden");
     renderSyncView();
@@ -1323,7 +1738,7 @@ $("sync-start-btn").addEventListener("click", async () => {
   showToast(
     failCount > 0
       ? `Sync complete: ${okCount} succeeded, ${failCount} failed`
-      : `Semua ${okCount} file berhasil disync!`
+      : `All ${okCount} files synced successfully!`
   );
 });
 
@@ -1600,7 +2015,7 @@ function openIphoneConfirmModal(udid, deviceName) {
   $("iphone-modal-user").textContent = currentName;
   $("iphone-modal-path").textContent = `ftp/${currentName}/`;
   $("iphone-modal-device").textContent = `Device: ${deviceName || "iPhone"} (${udid})`;
-  $("iphone-modal-confirm").textContent = `Ya, Sync ke ${currentName}`;
+  $("iphone-modal-confirm").textContent = `Yes, Sync to ${currentName}`;
   modal.classList.remove("hidden");
 }
 
@@ -1623,7 +2038,7 @@ $("iphone-modal-confirm")?.addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({ udid }),
     });
-    showToast(`Sync iPhone dimulai ke user ${currentName} (${job.job_id})`);
+    showToast(`iPhone sync started for user ${currentName} (${job.job_id})`);
     renderIphoneJob(job);
   } catch (e) {
     showToast("Failed to start sync: " + e.message);
@@ -1641,7 +2056,7 @@ function renderIphoneJob(job) {
   $("iphone-job-bar").style.width = `${pct}%`;
   $("iphone-job-label").textContent =
     job.state === "running"
-      ? `Importing ke ${job.username}...${job.current_file ? ` (${job.current_file})` : ""}`
+      ? `Importing to ${job.username}...${job.current_file ? ` (${job.current_file})` : ""}`
       : `Import ${job.state.toUpperCase()} — user: ${job.username}`;
   $("iphone-job-detail").textContent =
     `Total: ${total} · Copied: ${job.copied} · Processed: ${job.processed} · Skipped: ${job.skipped} · Errors: ${job.errors}` +
@@ -1961,7 +2376,7 @@ async function loadRbacPolicies() {
           showToast("Policy deleted");
           loadRbacPolicies();
         } catch (e) {
-          showToast("Gagal hapus policy: " + e.message);
+          showToast("Failed to delete policy: " + e.message);
         }
       });
     });
@@ -2064,7 +2479,7 @@ document.querySelectorAll("[data-sc-mode]").forEach((card) => {
     const mode = card.getAttribute("data-sc-mode");
     if ($("sc-mode")) $("sc-mode").value = mode;
     toggleStorageModeFields();
-    setStorageStatus(`Mode dipilih: ${mode.toUpperCase()} — klik Save & Apply untuk menyimpan`, "");
+    setStorageStatus(`Selected mode: ${mode.toUpperCase()} — click Save & Apply to save`, "");
   });
 });
 
@@ -2135,7 +2550,7 @@ $("rbac-policy-form")?.addEventListener("submit", async (e) => {
     showToast("Policy added");
     loadRbacPolicies();
   } catch (err) {
-    showToast("Gagal tambah policy: " + err.message);
+    showToast("Failed to add policy: " + err.message);
   }
 });
 
@@ -2148,10 +2563,10 @@ $("rbac-group-form")?.addEventListener("submit", async (e) => {
     });
     $("rg-name").value = "";
     $("rg-desc").value = "";
-    showToast("Group dibuat");
+    showToast("Group created");
     loadRbacGroupsAndUsers();
   } catch (err) {
-    showToast("Gagal buat group: " + err.message);
+    showToast("Failed to create group: " + err.message);
   }
 });
 

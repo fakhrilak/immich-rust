@@ -407,7 +407,7 @@ async fn propfind_docs(
             let _ = tokio::task::spawn_blocking(move || drive::index_path(&db, &uid, &d, &t)).await;
             self_entry = state.db.drive_get(&user.id, &clean).ok().flatten();
             if self_entry.is_none() {
-                // Fallback ke metadata filesystem untuk dotfile macOS (._*, .DS_Store)
+                // Fallback to filesystem metadata for macOS dotfiles (._*, .DS_Store)
                 is_dir = meta.is_dir();
                 disk_meta = Some(meta);
             }

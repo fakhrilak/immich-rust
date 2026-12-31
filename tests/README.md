@@ -1,30 +1,30 @@
-# Test Suite `immich-rs`
+# `immich-rs` Test Suite
 
-Suite pengujian otomatis untuk memvalidasi konfigurasi, SSL/TLS, mode penyimpanan (`local` / `nfs` / `s3a`), upload & thumbnail per-user, serta integrasi permission Apache Ranger dari Zilog-FS (`/etc/zilog-fs/policies.toml`).
+Automated test suite to validate configuration, SSL/TLS, storage modes (`local` / `nfs` / `s3a`), per-user uploads & thumbnails, and Apache Ranger permission integration from Zilog-FS (`/etc/zilog-fs/policies.toml`).
 
-## Aturan untuk Developer / AI Agent
-1. **Setiap kali ada perubahan kode & build**, jalankan `./tests/run_all.sh` untuk memastikan semua test `PASS`.
-2. **Setiap kali selesai build**, naikkan versi di `Cargo.toml` (mis. `0.2.0` -> `0.2.1`) dan catat perubahan di `CHANGELOG.md`.
-3. Semua test berjalan di **port, data_dir, dan config sementara** (tidak mengganggu service live port `443` maupun `/var/lib/immich-rs/immich.db`).
-4. Test permission (`test_04_zilog_permissions.sh`) memakai file `policies.toml` sementara agar tidak mengubah `/etc/zilog-fs/policies.toml` live.
+## Rules for Developers / AI Agents
+1. **After every code change & build**, run `./tests/run_all.sh` to ensure all tests `PASS`.
+2. **After every build**, bump the version in `Cargo.toml` (e.g. `0.2.0` -> `0.2.1`) and record changes in `CHANGELOG.md`.
+3. All tests run on a **temporary port, data_dir, and config** (without affecting the live service on port `443` or `/var/lib/immich-rs/immich.db`).
+4. The permission test (`test_04_zilog_permissions.sh`) uses a temporary `policies.toml` file so it never modifies the live `/etc/zilog-fs/policies.toml`.
 
-## Daftar Test
-| Script | Cakupan |
+## Test List
+| Script | Coverage |
 |---|---|
-| `test_01_config_and_tls.sh` | Parsing `config.conf`, override env var, listener HTTPS TLS (self-signed), HTTP -> HTTPS 301 redirect |
-| `test_02_storage_local_peruser.sh` | Mode `local`, setup user admin + user biasa, upload per-user bertanggal, generate thumbnail per-user, isolasi antar user |
-| `test_03_s3a_zilog_integration.sh` | Mode `s3a` ke Zilog-FS live (`127.0.0.1:9000`), upload -> simpan ke `s3a://immich-rs/uploads/...`, serve original + thumb + HTTP `Range`, cleanup otomatis |
-| `test_04_zilog_permissions.sh` | Integrasi Ranger policy (`allow`/`deny` override, read-only user tidak boleh upload `403`, denied user tidak boleh read `403`, `/api/policy/check`, per-user S3 creds) |
-| `test_05_nfs_mode_check.sh` | Validasi config `storage_mode = nfs` dan deteksi mount point `/mnt/zilog-fs` |
-| `test_06_web_login_cookie.sh` | Login web via cookie HTTPS, split multiple `Cookie:` headers (HTTP/2 RFC 9113), `/api/auth/me`, `/api/web/assets`, `/api/stats`, dan logout |
-| `test_07_iphone_and_albums.sh` | Deteksi tool iPhone USB, background import `DCIM/` → `ftp/<user>/` (`Photos/`), serta CRUD Album lengkap kompatibel Immich (`POST`/`GET`/`PATCH`/`DELETE /api/albums` & `PUT`/`DELETE /api/albums/:id/assets`) |
+| `test_01_config_and_tls.sh` | `config.conf` parsing, env var overrides, HTTPS TLS listener (self-signed), HTTP -> HTTPS 301 redirect |
+| `test_02_storage_local_peruser.sh` | `local` mode, admin + regular user setup, dated per-user uploads, per-user thumbnail generation, cross-user isolation |
+| `test_03_s3a_zilog_integration.sh` | `s3a` mode against live Zilog-FS (`127.0.0.1:9000`), upload -> store to `s3a://immich-rs/uploads/...`, serve original + thumb + HTTP `Range`, auto-cleanup |
+| `test_04_zilog_permissions.sh` | Ranger policy integration (`allow`/`deny` override, read-only user upload denied `403`, denied user read denied `403`, `/api/policy/check`, per-user S3 creds) |
+| `test_05_nfs_mode_check.sh` | `storage_mode = nfs` config validation and `/mnt/zilog-fs` mount point detection |
+| `test_06_web_login_cookie.sh` | Web login via HTTPS cookie, multiple `Cookie:` header splitting (HTTP/2 RFC 9113), `/api/auth/me`, `/api/web/assets`, `/api/stats`, and logout |
+| `test_07_iphone_and_albums.sh` | iPhone USB tool detection, background import `DCIM/` → `ftp/<user>/` (`Photos/`), and full Immich-compatible Album CRUD (`POST`/`GET`/`PATCH`/`DELETE /api/albums` & `PUT`/`DELETE /api/albums/:id/assets`) |
 
-## Cara Menjalankan
+## How to Run
 ```bash
 cd /root/immich-rust
 ./tests/run_all.sh
 ```
-Atau jalankan satu test:
+Or run a single test:
 ```bash
 BIN=./target/release/immich-rs bash tests/test_04_zilog_permissions.sh
 ```

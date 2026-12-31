@@ -305,7 +305,10 @@ async fn async_main() -> anyhow::Result<()> {
             let redirect_addr: SocketAddr = format!("{}:{}", config.host, redirect_port).parse()?;
             let https_port = config.port;
             tokio::spawn(async move {
-                let redirect_app = Router::new().fallback(any(move |Host(host): Host, uri: Uri| async move {
+                let redirect_app = Router::new()
+                    .route("/rootca.crt", axum::routing::get(routes::serve_root_ca))
+                    .route("/ca.cer", axum::routing::get(routes::serve_root_ca))
+                    .fallback(any(move |Host(host): Host, uri: Uri| async move {
                     let hostname = host.split(':').next().unwrap_or(&host);
                     let location = if https_port == 443 {
                         format!("https://{}{}", hostname, uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/"))

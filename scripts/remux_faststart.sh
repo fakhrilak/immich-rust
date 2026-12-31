@@ -37,11 +37,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-command -v ffmpeg >/dev/null 2>&1 || { echo "ERROR: ffmpeg tidak ditemukan"; exit 1; }
-command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 tidak ditemukan"; exit 1; }
+command -v ffmpeg >/dev/null 2>&1 || { echo "ERROR: ffmpeg not found"; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found"; exit 1; }
 
 if [[ ! -e "$TARGET_DIR" ]]; then
-  echo "ERROR: path tidak ditemukan: $TARGET_DIR"
+  echo "ERROR: path not found: $TARGET_DIR"
   exit 1
 fi
 
@@ -130,9 +130,9 @@ while IFS= read -r -d '' file; do
   fi
 
   if [[ $LIMIT -gt 0 && $remuxed -ge $LIMIT ]]; then
-    echo "Batas --limit $LIMIT tercapai."
+    echo "Limit --limit $LIMIT reached."
     break
   fi
 done < <(if [[ -f "$TARGET_DIR" ]]; then printf '%s\0' "$TARGET_DIR"; else find "$TARGET_DIR" -type f \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.m4v" \) -print0; fi)
 
-echo "Selesai: checked=$checked remuxed=$remuxed skipped=$skipped failed=$failed (dry_run=$DRY_RUN)"
+echo "Done: checked=$checked remuxed=$remuxed skipped=$skipped failed=$failed (dry_run=$DRY_RUN)"
